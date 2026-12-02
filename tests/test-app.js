@@ -16,16 +16,25 @@ process.on('exit', () => {
   try { fs.unlinkSync(tmpRequestsFile); } catch (_) { /* already gone */ }
 });
 
-const { handleRequest, HOST, parseEnvContent, loadDotEnv } = require('../server.js');
+const { handleRequest, HOST, parseEnvContent, loadDotEnv, _resetRateLimits } = require('../server.js');
 
 class MockRequest extends EventEmitter {
-  constructor(method, url, body = null, headers = {}) {
+  constructor(method, url, body = null, headers = {}, options = {}) {
     super();
     this.method = method;
     this.url = url;
     this.headers = { host: '127.0.0.1:3000', ...headers };
-    this.socket = { remoteAddress: '127.0.0.1', encrypted: false };
-    this._body = body ? JSON.stringify(body) : null;
+    this.socket = {
+      remoteAddress: options.remoteAddress || '127.0.0.1',
+      encrypted: Boolean(options.encrypted)
+    };
+    this._body = options.rawBody !== undefined
+      ? options.rawBody
+      : (body !== null && body !== undefined ? JSON.stringify(body) : null);
+  }
+
+  destroy() {
+    this._destroyed = true;
   }
 
   start() {
@@ -33,7 +42,9 @@ class MockRequest extends EventEmitter {
       if (this._body) {
         this.emit('data', Buffer.from(this._body));
       }
-      this.emit('end');
+      if (!this._destroyed) {
+        this.emit('end');
+      }
     });
   }
 }
@@ -71,7 +82,7 @@ class MockResponse {
         headers: this.headers,
         rawBody: fullBuffer,
         text: bodyStr,
-        json: isJson ? JSON.parse(bodyStr) : null
+        json: isJson && bodyStr ? JSON.parse(bodyStr) : null
       });
     }
   }
@@ -83,8 +94,8 @@ class MockResponse {
   }
 }
 
-async function simulate(method, url, body = null, headers = {}) {
-  const req = new MockRequest(method, url, body, headers);
+async function simulate(method, url, body = null, headers = {}, options = {}) {
+  const req = new MockRequest(method, url, body, headers, options);
   const res = new MockResponse();
   const promise = res.waitForResponse();
   handleRequest(req, res);
@@ -320,16 +331,21 @@ async function runTests() {
     assert(resPhotosPage.statusCode === 200 && resPhotosPage.text.includes('photoGallery'), '/photos page returns 200 with gallery container');
     const resPhotosApi = await simulate('GET', '/api/photos');
     assert(resPhotosApi.statusCode === 200 && Array.isArray(resPhotosApi.json.photos), 'GET /api/photos returns photos array');
-    const resLogoMissing = await simulate('GET', '/logo');
-    assert(resLogoMissing.statusCode === 404, 'GET /logo returns 404 when no custom logo file exists');
 
     const imagesDir = path.join(__dirname, '..', 'public', 'images');
     const tmpLogoPath = path.join(imagesDir, 'logo.png');
     const tmpPhotoPath = path.join(imagesDir, 'zz-test-photo.png');
     const onePxPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
-    fs.writeFileSync(tmpLogoPath, onePxPng);
-    fs.writeFileSync(tmpPhotoPath, onePxPng);
+    const existingLogoBackup = fs.existsSync(tmpLogoPath) ? fs.readFileSync(tmpLogoPath) : null;
     try {
+      if (existingLogoBackup !== null) {
+        fs.unlinkSync(tmpLogoPath);
+      }
+      const resLogoMissing = await simulate('GET', '/logo');
+      assert(resLogoMissing.statusCode === 404, 'GET /logo returns 404 when no custom logo file exists');
+
+      fs.writeFileSync(tmpLogoPath, onePxPng);
+      fs.writeFileSync(tmpPhotoPath, onePxPng);
       const resLogoPresent = await simulate('GET', '/logo');
       assert(resLogoPresent.statusCode === 200 && resLogoPresent.headers['Content-Type'] === 'image/png', 'GET /logo serves custom logo.png from public/images');
       const resPhotosWithFiles = await simulate('GET', '/api/photos');
@@ -339,7 +355,11 @@ async function runTests() {
         'GET /api/photos lists gallery images and excludes logo.*'
       );
     } finally {
-      try { fs.unlinkSync(tmpLogoPath); } catch (_) {}
+      if (existingLogoBackup !== null) {
+        fs.writeFileSync(tmpLogoPath, existingLogoBackup);
+      } else {
+        try { fs.unlinkSync(tmpLogoPath); } catch (_) {}
+      }
       try { fs.unlinkSync(tmpPhotoPath); } catch (_) {}
     }
 
@@ -386,6 +406,106 @@ async function runTests() {
       try { fs.unlinkSync(roFile); } catch (_) {}
       try { fs.rmdirSync(roDir); } catch (_) {}
     }
+
+    // 12. Security audit regression tests (Caddy proxy, CSP, auth, CSRF, static, validation, rate limits)
+    console.log('\nTest 12: Security hardening & Caddy reverse-proxy checks');
+    _resetRateLimits();
+
+    // 12a. Security headers & strict CSP (no unsafe-inline in script-src, no wildcard CORS)
+    const csp = resHome.headers['Content-Security-Policy'] || '';
+    assert(csp.includes("script-src 'self'") && !csp.includes("script-src 'self' 'unsafe-inline'"), 'Homepage sets strict CSP with script-src self (no unsafe-inline)');
+    assert(resHome.headers['X-Frame-Options'] === 'DENY', 'Sets X-Frame-Options: DENY');
+    assert(resHome.headers['X-Content-Type-Options'] === 'nosniff', 'Sets X-Content-Type-Options: nosniff');
+    assert(Boolean(resHome.headers['Permissions-Policy']), 'Sets Permissions-Policy header');
+    assert(resPackages.headers['Access-Control-Allow-Origin'] === undefined, 'Public API does not emit wildcard Access-Control-Allow-Origin');
+
+    // 12b. Caddy reverse proxy HTTPS detection (trust X-Forwarded-Proto only from loopback)
+    const resCaddyHttps = await simulate('GET', '/', null, { 'x-forwarded-proto': 'https' }, { remoteAddress: '127.0.0.1' });
+    assert(Boolean(resCaddyHttps.headers['Strict-Transport-Security']), 'Emits HSTS when X-Forwarded-Proto: https comes from loopback Caddy');
+    const resUntrustedHttps = await simulate('GET', '/', null, { 'x-forwarded-proto': 'https' }, { remoteAddress: '203.0.113.9' });
+    assert(!resUntrustedHttps.headers['Strict-Transport-Security'], 'Ignores X-Forwarded-Proto from non-loopback peer');
+
+    const resCaddyLogin = await simulate('POST', '/api/admin/login', {
+      username: 'owner',
+      password: 'correct-horse-battery-staple'
+    }, { 'x-forwarded-proto': 'https' }, { remoteAddress: '127.0.0.1' });
+    const caddyCookie = resCaddyLogin.headers['Set-Cookie'] || '';
+    assert(caddyCookie.includes('Secure'), 'Sets Secure cookie attribute when behind Caddy HTTPS');
+
+    // 12c. Server-side session revocation on logout
+    const caddyCookiePair = caddyCookie.split(';')[0];
+    const resBeforeLogout = await simulate('GET', '/api/requests', null, { cookie: caddyCookiePair });
+    assert(resBeforeLogout.statusCode === 200, 'Session token works before logout');
+    await simulate('POST', '/api/admin/logout', null, { cookie: caddyCookiePair });
+    const resAfterLogout = await simulate('GET', '/api/requests', null, { cookie: caddyCookiePair });
+    assert(resAfterLogout.statusCode === 401, 'Session token is revoked server-side after logout');
+
+    // 12d. CSRF Origin validation on admin mutations and booking POST
+    const resLoginForCsrf = await simulate('POST', '/api/admin/login', {
+      username: 'owner',
+      password: 'correct-horse-battery-staple'
+    });
+    const csrfCookie = (resLoginForCsrf.headers['Set-Cookie'] || '').split(';')[0];
+    const resCsrfPatch = await simulate('PATCH', '/api/requests/REQ-0000', { status: 'Confirmed' }, {
+      cookie: csrfCookie,
+      origin: 'https://evil.example'
+    });
+    assert(resCsrfPatch.statusCode === 403, 'Cross-origin PATCH with session cookie is rejected with 403');
+    const resCsrfBooking = await simulate('POST', '/api/requests', bookingPayload, {
+      origin: 'https://evil.example'
+    });
+    assert(resCsrfBooking.statusCode === 403, 'Cross-origin POST /api/requests is rejected with 403');
+
+    // 12e. Basic Auth brute-force rate limiting & X-Forwarded-For spoofing resistance
+    _resetRateLimits();
+    const badBasic = 'Basic ' + Buffer.from('owner:wrong-password').toString('base64');
+    for (let i = 0; i < 10; i++) {
+      // Spoof a different leftmost XFF IP each time; rightmost IP (set by Caddy) stays constant
+      await simulate('GET', '/api/requests', null, {
+        authorization: badBasic,
+        'x-forwarded-for': `198.51.100.${i + 1}, 203.0.113.50`
+      }, { remoteAddress: '127.0.0.1' });
+    }
+    const resBasicRateLimited = await simulate('GET', '/api/requests', null, {
+      authorization: badBasic,
+      'x-forwarded-for': '198.51.100.99, 203.0.113.50'
+    }, { remoteAddress: '127.0.0.1' });
+    assert(resBasicRateLimited.statusCode === 429 && Boolean(resBasicRateLimited.headers['Retry-After']), 'Basic Auth enforces rate limiting using rightmost X-Forwarded-For IP');
+
+    // 12f. Malformed Host header, path traversal, null byte, dotfiles, non-web files
+    const resBadHost = await simulate('GET', '/', null, { host: 'invalid host!@#:badport' });
+    assert(resBadHost.statusCode === 200, 'Malformed Host header does not crash URL parser');
+    const resTraversal = await simulate('GET', '/..%2Fserver.js');
+    assert(resTraversal.statusCode === 403 || resTraversal.statusCode === 404, 'Path traversal to server.js is blocked');
+    const resNullByte = await simulate('GET', '/index.html%00.png');
+    assert(resNullByte.statusCode === 400, 'Null byte in URL returns 400');
+    const resDotfile = await simulate('GET', '/.env');
+    assert(resDotfile.statusCode === 404, 'Dotfile request (/.env) returns 404');
+    const resReadme = await simulate('GET', '/images/README.txt');
+    assert(resReadme.statusCode === 404, 'Non-web asset (/images/README.txt) returns 404');
+
+    // 12g. Booking input validation, malformed JSON (400), oversized body (413), booking rate limit (429)
+    _resetRateLimits();
+    const resBadPkg = await simulate('POST', '/api/requests', { ...bookingPayload, packageId: 'nonexistent-pkg' });
+    assert(resBadPkg.statusCode === 400, 'Unknown packageId is rejected with 400');
+    const resBadDate = await simulate('POST', '/api/requests', { ...bookingPayload, eventDate: '2026-02-30' });
+    assert(resBadDate.statusCode === 400, 'Invalid calendar date (2026-02-30) is rejected with 400');
+    const resBadTypes = await simulate('POST', '/api/requests', { ...bookingPayload, childName: { evil: true }, childAge: -5 });
+    assert(resBadTypes.statusCode === 400, 'Non-string/out-of-range fields return 400 instead of 500');
+    const resBadJson = await simulate('POST', '/api/requests', null, {}, { rawBody: '{not valid json' });
+    assert(resBadJson.statusCode === 400, 'Malformed JSON returns 400 instead of 500');
+    const resTooLarge = await simulate('POST', '/api/requests', null, {}, { rawBody: '{"a":"' + 'x'.repeat(40000) + '"}' });
+    assert(resTooLarge.statusCode === 413, 'Oversized JSON body (>32 KB) returns 413');
+
+    _resetRateLimits();
+    let bookingRateLimited = false;
+    for (let i = 0; i < 11; i++) {
+      const r = await simulate('POST', '/api/requests', { parentName: '' }, {
+        'x-forwarded-for': '203.0.113.77'
+      }, { remoteAddress: '127.0.0.1' });
+      if (r.statusCode === 429) bookingRateLimited = true;
+    }
+    assert(bookingRateLimited, 'POST /api/requests enforces per-IP rate limiting (429)');
 
     console.log(`\n================================`);
     console.log(`Test Results: ${passed} Passed, ${failed} Failed`);

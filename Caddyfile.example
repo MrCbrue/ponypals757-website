@@ -1,0 +1,51 @@
+# Example Caddyfile for deploying PonyPals757 with automatic HTTPS (autocert).
+# Replace ponypals757.com with your real domain name (and www subdomain if used).
+# Ensure DNS A / AAAA records point to this server and ports 80 & 443 are open.
+# Keep Node.js bound to 127.0.0.1:3000 so it is never directly reachable from the internet.
+
+{
+	# Optional: email for Let's Encrypt / ZeroSSL expiration and security notices
+	# email you@example.com
+}
+
+www.ponypals757.com {
+	redir https://ponypals757.com{uri} permanent
+}
+
+ponypals757.com {
+	# Compress responses (HTML, CSS, JS, JSON)
+	encode zstd gzip
+
+	# Enforce modern TLS (Caddy autocert manages certificates & HTTP->HTTPS redirects automatically)
+	tls {
+		protocols tls1.2 tls1.3
+	}
+
+	# Cap request body size at the edge (matches Node.js 32 KB JSON body limit)
+	request_body {
+		max_size 64KB
+	}
+
+	# Strip Server banner at the proxy edge; application sets CSP, HSTS, X-Frame-Options, etc.
+	header {
+		-Server
+		-X-Powered-By
+	}
+
+	# Proxy to the loopback-only Node.js server.
+	# Caddy automatically sets X-Forwarded-For and X-Forwarded-Proto: https,
+	# which server.js trusts only from loopback to mark session cookies Secure,
+	# emit HSTS, and enforce per-client-IP rate limiting.
+	reverse_proxy 127.0.0.1:3000 {
+		# Do not pass untrusted client X-Forwarded-* headers straight through;
+		# Caddy sets X-Forwarded-Proto and appends the real peer IP to X-Forwarded-For.
+		header_up Host {host}
+	}
+
+	log {
+		output file /var/log/caddy/ponypals757-access.log {
+			roll_size 10mb
+			roll_keep 5
+		}
+	}
+}

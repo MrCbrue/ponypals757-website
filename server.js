@@ -88,6 +88,13 @@ const parsedPort = Number.parseInt((process.env.PORT || '').trim(), 10);
 const PORT = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : 3000;
 const DATA_DIR = path.join(__dirname, 'data');
 const PUBLIC_DIR = path.join(__dirname, 'public');
+const REAL_PUBLIC_DIR = (() => {
+  try {
+    return fsSync.realpathSync(PUBLIC_DIR);
+  } catch (_) {
+    return path.resolve(PUBLIC_DIR);
+  }
+})();
 const IMAGES_DIR = path.join(PUBLIC_DIR, 'images');
 const SEED_REQUESTS_FILE = path.join(DATA_DIR, 'requests.json');
 const PONIES_FILE = path.join(DATA_DIR, 'ponies.json');
@@ -97,12 +104,24 @@ const SESSION_COOKIE_NAME = 'ponypals_admin_session';
 const SESSION_TTL_SECONDS = 12 * 60 * 60; // 12 hours
 const LOGIN_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const LOGIN_MAX_FAILURES = 10;
+const BOOKING_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+const BOOKING_MAX_REQUESTS = 10;
+const MAX_RATE_LIMIT_ENTRIES = 10000;
+const MAX_REVOKED_TOKENS = 10000;
+const MAX_JSON_BODY_BYTES = 32 * 1024; // 32 KB
+const MAX_STORED_REQUESTS = 10000;
 const ALLOWED_STATUSES = new Set(['Pending', 'Confirmed', 'Completed', 'Cancelled']);
 const CUSTOM_LOGO_NAMES = ['logo.png', 'logo.svg', 'logo.webp', 'logo.jpg', 'logo.jpeg'];
 const GALLERY_IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif']);
 const loginAttempts = new Map();
+const bookingAttempts = new Map();
+const revokedTokens = new Map();
 
-const TMP_REQUESTS_FILE = path.join(os.tmpdir(), 'ponypals-requests.json');
+const PRIVATE_TMP_DIR = path.join(
+  os.tmpdir(),
+  `ponypals757-${typeof process.getuid === 'function' ? process.getuid() : 'data'}`
+);
+const TMP_REQUESTS_FILE = path.join(PRIVATE_TMP_DIR, 'ponypals-requests.json');
 const configuredRequestsFile = expandHomePath((process.env.PONYPALS_REQUESTS_FILE || '').trim());
 let activeRequestsFile = configuredRequestsFile
   ? path.resolve(configuredRequestsFile)
@@ -130,12 +149,13 @@ function ensureRequestsFileInitialized(filePath) {
   if (fsSync.existsSync(filePath)) return;
   const reqDir = path.dirname(filePath);
   if (!fsSync.existsSync(reqDir)) {
-    fsSync.mkdirSync(reqDir, { recursive: true });
+    fsSync.mkdirSync(reqDir, { recursive: true, mode: 0o700 });
   }
   if (fsSync.existsSync(SEED_REQUESTS_FILE)) {
     fsSync.copyFileSync(SEED_REQUESTS_FILE, filePath);
+    try { fsSync.chmodSync(filePath, 0o600); } catch (_) {}
   } else {
-    fsSync.writeFileSync(filePath, '[]\n', 'utf-8');
+    fsSync.writeFileSync(filePath, '[]\n', { encoding: 'utf-8', mode: 0o600 });
   }
 }
 
@@ -146,7 +166,7 @@ try {
   }
 } catch (_) {}
 
-// Ensure active requests file exists and is writable; otherwise fall back to os.tmpdir()
+// Ensure active requests file exists and is writable; otherwise fall back to private tmp dir
 try {
   ensureRequestsFileInitialized(activeRequestsFile);
 } catch (_) {}
@@ -194,19 +214,71 @@ function safeEqual(a, b) {
 }
 
 function getSessionKey(config) {
-  if (config.sessionSecret) {
-    return sha256(config.sessionSecret);
-  }
-  return crypto.createHmac('sha256', 'ponypals-admin-session-v1').update(config.password).digest();
+  // Always mix ADMIN_PASSWORD so rotating the password invalidates all prior sessions
+  const secretBase = config.sessionSecret || 'ponypals-admin-session-v1';
+  return crypto.createHmac('sha256', secretBase).update(config.password).digest();
 }
 
 function signSessionToken(username, config) {
   const payload = Buffer.from(JSON.stringify({
     u: username,
+    jti: crypto.randomBytes(16).toString('hex'),
     exp: Date.now() + SESSION_TTL_SECONDS * 1000
   }), 'utf-8').toString('base64url');
   const sig = crypto.createHmac('sha256', getSessionKey(config)).update(payload).digest('base64url');
   return `${payload}.${sig}`;
+}
+
+function pruneRevokedTokens() {
+  const now = Date.now();
+  for (const [jti, exp] of revokedTokens) {
+    if (exp <= now) revokedTokens.delete(jti);
+  }
+  while (revokedTokens.size > MAX_REVOKED_TOKENS) {
+    const oldestKey = revokedTokens.keys().next().value;
+    revokedTokens.delete(oldestKey);
+  }
+}
+
+function parseVerifiedSessionPayload(token, config) {
+  if (!token || !config.password) return null;
+  const parts = String(token).split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return null;
+
+  const expectedSig = crypto.createHmac('sha256', getSessionKey(config)).update(payloadB64).digest();
+  let actualSig;
+  try {
+    actualSig = Buffer.from(sigB64, 'base64url');
+  } catch (_) {
+    return null;
+  }
+  if (actualSig.length !== expectedSig.length || !crypto.timingSafeEqual(actualSig, expectedSig)) {
+    return null;
+  }
+
+  try {
+    const data = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf-8'));
+    if (!data || typeof data.exp !== 'number' || data.exp <= Date.now()) return null;
+    if (!safeEqual(data.u || '', config.username)) return null;
+    if (data.jti && revokedTokens.has(data.jti)) return null;
+    return data;
+  } catch (_) {
+    return null;
+  }
+}
+
+function verifySessionToken(token, config) {
+  return parseVerifiedSessionPayload(token, config) !== null;
+}
+
+function revokeSessionToken(token, config) {
+  const payload = parseVerifiedSessionPayload(token, config);
+  if (payload && typeof payload.jti === 'string' && payload.jti) {
+    pruneRevokedTokens();
+    revokedTokens.set(payload.jti, payload.exp);
+  }
 }
 
 function parseCookies(req) {
@@ -227,82 +299,43 @@ function parseCookies(req) {
   return cookies;
 }
 
-function verifySessionToken(token, config) {
-  if (!token || !config.password) return false;
-  const parts = String(token).split('.');
-  if (parts.length !== 2) return false;
-  const [payloadB64, sigB64] = parts;
-  if (!payloadB64 || !sigB64) return false;
-
-  const expectedSig = crypto.createHmac('sha256', getSessionKey(config)).update(payloadB64).digest();
-  let actualSig;
-  try {
-    actualSig = Buffer.from(sigB64, 'base64url');
-  } catch (_) {
-    return false;
-  }
-  if (actualSig.length !== expectedSig.length || !crypto.timingSafeEqual(actualSig, expectedSig)) {
-    return false;
-  }
-
-  try {
-    const data = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf-8'));
-    if (!data || typeof data.exp !== 'number' || data.exp <= Date.now()) return false;
-    return safeEqual(data.u || '', config.username);
-  } catch (_) {
-    return false;
-  }
-}
-
-function verifyBasicAuth(req, config) {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Basic ') || !config.password) return false;
-  let decoded = '';
-  try {
-    decoded = Buffer.from(authHeader.slice(6).trim(), 'base64').toString('utf-8');
-  } catch (_) {
-    return false;
-  }
-  const sep = decoded.indexOf(':');
-  if (sep === -1) return false;
-  const user = decoded.slice(0, sep);
-  const pass = decoded.slice(sep + 1);
-  return safeEqual(user, config.username) && safeEqual(pass, config.password);
-}
-
-function isAdminAuthenticated(req, config) {
-  if (!config.password) return false;
-  const cookies = parseCookies(req);
-  if (verifySessionToken(cookies[SESSION_COOKIE_NAME], config)) return true;
-  if (verifyBasicAuth(req, config)) return true;
-  return false;
+function isTrustedProxy(req) {
+  const remote = (req.socket && req.socket.remoteAddress) || '';
+  return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
 }
 
 function isHttpsRequest(req) {
   if (req.socket && req.socket.encrypted) return true;
-  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  if (!isTrustedProxy(req)) return false;
+  const rawProto = String(req.headers['x-forwarded-proto'] || '');
+  const parts = rawProto.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+  const proto = parts[parts.length - 1] || '';
   return proto === 'https';
-}
-
-function buildSessionCookie(value, maxAgeSeconds, secure) {
-  const parts = [
-    `${SESSION_COOKIE_NAME}=${encodeURIComponent(value)}`,
-    'Path=/',
-    'HttpOnly',
-    'SameSite=Strict',
-    `Max-Age=${maxAgeSeconds}`
-  ];
-  if (secure) parts.push('Secure');
-  return parts.join('; ');
 }
 
 function getClientIp(req) {
   const remote = (req.socket && req.socket.remoteAddress) || 'unknown';
-  const isLoopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
-  if (isLoopback && req.headers['x-forwarded-for']) {
-    return String(req.headers['x-forwarded-for']).split(',')[0].trim();
+  if (isTrustedProxy(req) && req.headers['x-forwarded-for']) {
+    // Use the rightmost entry added by Caddy to prevent client-side X-Forwarded-For spoofing
+    const parts = String(req.headers['x-forwarded-for']).split(',').map(s => s.trim()).filter(Boolean);
+    if (parts.length > 0) {
+      return parts[parts.length - 1];
+    }
   }
   return remote;
+}
+
+function pruneRateLimitMap(map, windowMs) {
+  const now = Date.now();
+  for (const [key, entry] of map) {
+    if (now - entry.windowStart > windowMs) {
+      map.delete(key);
+    }
+  }
+  while (map.size >= MAX_RATE_LIMIT_ENTRIES) {
+    const oldestKey = map.keys().next().value;
+    map.delete(oldestKey);
+  }
 }
 
 function isRateLimited(ip) {
@@ -320,6 +353,9 @@ function recordLoginFailure(ip) {
   const now = Date.now();
   const entry = loginAttempts.get(ip);
   if (!entry || now - entry.windowStart > LOGIN_WINDOW_MS) {
+    if (loginAttempts.size >= MAX_RATE_LIMIT_ENTRIES) {
+      pruneRateLimitMap(loginAttempts, LOGIN_WINDOW_MS);
+    }
     loginAttempts.set(ip, { failures: 1, windowStart: now });
   } else {
     entry.failures += 1;
@@ -330,24 +366,149 @@ function clearLoginFailures(ip) {
   loginAttempts.delete(ip);
 }
 
-function securityHeaders(extra = {}) {
-  return {
+function checkAndRecordBookingAttempt(ip) {
+  const now = Date.now();
+  const entry = bookingAttempts.get(ip);
+  if (!entry || now - entry.windowStart > BOOKING_WINDOW_MS) {
+    if (bookingAttempts.size >= MAX_RATE_LIMIT_ENTRIES) {
+      pruneRateLimitMap(bookingAttempts, BOOKING_WINDOW_MS);
+    }
+    bookingAttempts.set(ip, { count: 1, windowStart: now });
+    return true;
+  }
+  if (entry.count >= BOOKING_MAX_REQUESTS) {
+    return false;
+  }
+  entry.count += 1;
+  return true;
+}
+
+function verifyBasicAuth(req, config) {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Basic ') || !config.password) {
+    return { attempted: false, valid: false, rateLimited: false };
+  }
+  const ip = getClientIp(req);
+  if (isRateLimited(ip)) {
+    return { attempted: true, valid: false, rateLimited: true };
+  }
+  let decoded = '';
+  try {
+    decoded = Buffer.from(authHeader.slice(6).trim(), 'base64').toString('utf-8');
+  } catch (_) {
+    recordLoginFailure(ip);
+    return { attempted: true, valid: false, rateLimited: false };
+  }
+  const sep = decoded.indexOf(':');
+  if (sep === -1) {
+    recordLoginFailure(ip);
+    return { attempted: true, valid: false, rateLimited: false };
+  }
+  const user = decoded.slice(0, sep);
+  const pass = decoded.slice(sep + 1);
+  if (safeEqual(user, config.username) && safeEqual(pass, config.password)) {
+    clearLoginFailures(ip);
+    return { attempted: true, valid: true, rateLimited: false };
+  }
+  recordLoginFailure(ip);
+  return { attempted: true, valid: false, rateLimited: false };
+}
+
+function authenticateAdmin(req, config) {
+  if (!config.password) {
+    return { authenticated: false, rateLimited: false, method: null };
+  }
+  const cookies = parseCookies(req);
+  if (verifySessionToken(cookies[SESSION_COOKIE_NAME], config)) {
+    return { authenticated: true, rateLimited: false, method: 'cookie' };
+  }
+  const basic = verifyBasicAuth(req, config);
+  if (basic.valid) {
+    return { authenticated: true, rateLimited: false, method: 'basic' };
+  }
+  return { authenticated: false, rateLimited: basic.rateLimited, method: null };
+}
+
+function isAdminAuthenticated(req, config) {
+  return authenticateAdmin(req, config).authenticated;
+}
+
+function isSameOriginHeaderValid(req) {
+  const host = String(req.headers.host || '').trim().toLowerCase();
+  const origin = req.headers.origin;
+  if (origin !== undefined) {
+    if (!host) return false;
+    try {
+      const parsedOrigin = new URL(String(origin));
+      return parsedOrigin.host.toLowerCase() === host;
+    } catch (_) {
+      return false;
+    }
+  }
+  const referer = req.headers.referer;
+  if (referer !== undefined) {
+    if (!host) return false;
+    try {
+      const parsedReferer = new URL(String(referer));
+      return parsedReferer.host.toLowerCase() === host;
+    } catch (_) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function buildSessionCookie(value, maxAgeSeconds, secure) {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(value)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Strict',
+    `Max-Age=${maxAgeSeconds}`
+  ];
+  if (secure) parts.push('Secure');
+  return parts.join('; ');
+}
+
+const DEFAULT_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com",
+  "img-src 'self' data:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'"
+].join('; ');
+
+function securityHeaders(req, extra = {}) {
+  const headers = {
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY',
     'Referrer-Policy': 'strict-origin-when-cross-origin',
-    ...extra
+    'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=(), usb=()',
+    'Cross-Origin-Opener-Policy': 'same-origin',
+    'Cross-Origin-Resource-Policy': 'same-origin',
+    'Content-Security-Policy': DEFAULT_CSP
   };
+  if (req && isHttpsRequest(req)) {
+    headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains';
+  }
+  return { ...headers, ...extra };
 }
 
-function sendHtml(res, statusCode, html, extraHeaders = {}) {
+function sendHtml(req, res, statusCode, html, extraHeaders = {}) {
   const buf = Buffer.from(html, 'utf-8');
-  res.writeHead(statusCode, securityHeaders({
+  const isHead = req && req.method && req.method.toUpperCase() === 'HEAD';
+  res.writeHead(statusCode, securityHeaders(req, {
     'Content-Type': 'text/html; charset=utf-8',
     'Content-Length': buf.length,
     'Cache-Control': 'no-store',
     ...extraHeaders
   }));
-  res.end(buf);
+  res.end(isHead ? undefined : buf);
 }
 
 function renderAdminLoginPage() {
@@ -390,41 +551,7 @@ function renderAdminLoginPage() {
       <a href="/" class="login-back">Back to website</a>
     </div>
   </main>
-  <script>
-    const form = document.getElementById('adminLoginForm');
-    const errorEl = document.getElementById('loginError');
-    const btn = document.getElementById('loginBtn');
-    form.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      errorEl.classList.remove('visible');
-      errorEl.textContent = '';
-      btn.disabled = true;
-      btn.textContent = 'Signing in...';
-      try {
-        const res = await fetch('/api/admin/login', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            username: form.username.value,
-            password: form.password.value
-          })
-        });
-        const data = await res.json();
-        if (res.ok && data.success) {
-          window.location.href = '/admin';
-          return;
-        }
-        errorEl.textContent = data.message || 'Invalid username or password.';
-        errorEl.classList.add('visible');
-      } catch (_) {
-        errorEl.textContent = 'Could not reach the server. Please try again.';
-        errorEl.classList.add('visible');
-      } finally {
-        btn.disabled = false;
-        btn.textContent = 'Sign in';
-      }
-    });
-  </script>
+  <script src="/js/login.js"></script>
 </body>
 </html>`;
 }
@@ -435,14 +562,14 @@ function renderAdminUnconfiguredPage() {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Owner Portal Locked | PonyPals757</title>
+  <title>Owner Portal Unavailable | PonyPals757</title>
   <meta name="robots" content="noindex">
   <link rel="stylesheet" href="/css/style.css">
 </head>
 <body>
   <main class="container" style="max-width: 560px; padding: 80px 24px;">
-    <h1 style="font-size: 1.9rem; margin-bottom: 12px;">Owner portal is locked</h1>
-    <p>Set the <code>ADMIN_PASSWORD</code> environment variable (or add it to <code>.env</code>) and restart the server to enable sign-in.</p>
+    <h1 style="font-size: 1.9rem; margin-bottom: 12px;">Owner portal is unavailable</h1>
+    <p>Sign-in is currently disabled. Please contact the site administrator to complete configuration.</p>
     <p style="margin-top: 18px;"><a href="/" class="text-link">Back to website</a></p>
   </main>
 </body>
@@ -480,19 +607,23 @@ async function readJson(filePath, fallback = []) {
   }
 }
 
-async function writeFileDurable(targetPath, jsonStr) {
+async function writeFileDurable(targetPath, jsonStr, options = {}) {
   const dir = path.dirname(targetPath);
   if (!fsSync.existsSync(dir)) {
-    fsSync.mkdirSync(dir, { recursive: true });
+    fsSync.mkdirSync(dir, { recursive: true, mode: options.dirMode || 0o755 });
   }
-  const tempPath = `${targetPath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  await fs.writeFile(tempPath, jsonStr, 'utf-8');
+  const fileMode = options.mode;
+  const tempPath = `${targetPath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  await fs.writeFile(tempPath, jsonStr, fileMode ? { encoding: 'utf-8', mode: fileMode } : 'utf-8');
   try {
     await fs.rename(tempPath, targetPath);
   } catch (renameErr) {
     try { await fs.unlink(tempPath); } catch (_) {}
     // Fallback for bind-mounted files or filesystems that disallow rename over target
-    await fs.writeFile(targetPath, jsonStr, 'utf-8');
+    await fs.writeFile(targetPath, jsonStr, fileMode ? { encoding: 'utf-8', mode: fileMode } : 'utf-8');
+  }
+  if (fileMode) {
+    try { await fs.chmod(targetPath, fileMode); } catch (_) {}
   }
 }
 
@@ -505,12 +636,12 @@ async function writeJson(filePath, data) {
 
   inMemoryRequests = [...data];
   try {
-    await writeFileDurable(activeRequestsFile, jsonStr);
+    await writeFileDurable(activeRequestsFile, jsonStr, { mode: 0o600, dirMode: 0o700 });
     diskPersistenceOk = true;
   } catch (err) {
     if (!configuredRequestsFile && activeRequestsFile !== TMP_REQUESTS_FILE) {
       try {
-        await writeFileDurable(TMP_REQUESTS_FILE, jsonStr);
+        await writeFileDurable(TMP_REQUESTS_FILE, jsonStr, { mode: 0o600, dirMode: 0o700 });
         activeRequestsFile = TMP_REQUESTS_FILE;
         diskPersistenceOk = true;
         console.warn(`[PonyPals757] Warning: ${REQUESTS_FILE} not writable (${err.message}); persisted to ${TMP_REQUESTS_FILE}.`);
@@ -533,7 +664,7 @@ async function listGalleryPhotos() {
       .filter(entry => entry.isFile())
       .map(entry => entry.name)
       .filter(name => {
-        if (/^logo\./i.test(name)) return false;
+        if (name.startsWith('.') || /^logo\./i.test(name)) return false;
         return GALLERY_IMAGE_EXTS.has(path.extname(name).toLowerCase());
       })
       .sort((a, b) => {
@@ -563,27 +694,71 @@ function findCustomLogoPath() {
   return null;
 }
 
+function createHttpError(statusCode, message) {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  return err;
+}
+
 function parseJsonBody(req) {
   return new Promise((resolve, reject) => {
-    let body = '';
+    const contentLength = Number.parseInt(String(req.headers['content-length'] || ''), 10);
+    if (Number.isFinite(contentLength) && contentLength > MAX_JSON_BODY_BYTES) {
+      return reject(createHttpError(413, 'Payload too large'));
+    }
+
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
+
     req.on('data', chunk => {
-      body += chunk;
-      if (body.length > 2e6) { // 2MB limit
-        req.destroy();
-        reject(new Error('Payload too large'));
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf-8');
+      totalBytes += buf.length;
+      if (totalBytes > MAX_JSON_BODY_BYTES) {
+        settled = true;
+        if (typeof req.destroy === 'function') req.destroy();
+        return reject(createHttpError(413, 'Payload too large'));
       }
+      chunks.push(buf);
     });
+
     req.on('end', () => {
-      if (!body) return resolve({});
+      if (settled) return;
+      settled = true;
+      if (totalBytes === 0) return resolve({});
       try {
-        resolve(JSON.parse(body));
-      } catch (err) {
-        reject(new Error('Invalid JSON format'));
+        const parsed = JSON.parse(Buffer.concat(chunks, totalBytes).toString('utf-8'));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return reject(createHttpError(400, 'JSON body must be an object'));
+        }
+        resolve(parsed);
+      } catch (_) {
+        reject(createHttpError(400, 'Invalid JSON format'));
       }
     });
-    req.on('error', reject);
+
+    req.on('error', err => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
+
+function sanitizeForLog(value) {
+  return String(value ?? '').replace(/[\r\n\t\x00-\x1f\x7f]/g, ' ').slice(0, 120);
+}
+
+function isValidCalendarDate(dateStr) {
+  if (typeof dateStr !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
+  const [y, m, d] = dateStr.split('-').map(Number);
+  if (y < 2000 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
+const EMAIL_RE = /^[^\s@\x00-\x1f\x7f]+@[^\s@\x00-\x1f\x7f]+\.[^\s@\x00-\x1f\x7f]{2,}$/;
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -600,90 +775,135 @@ const MIME_TYPES = {
   '.woff2': 'font/woff2'
 };
 
-async function serveStatic(res, filePath, options = {}) {
+async function serveStatic(req, res, filePath, options = {}) {
+  const isHead = req && req.method && req.method.toUpperCase() === 'HEAD';
   try {
+    if (String(filePath).includes('\0')) {
+      res.writeHead(400, securityHeaders(req, { 'Content-Type': 'text/plain; charset=utf-8' }));
+      return res.end(isHead ? undefined : 'Bad Request');
+    }
+
     // Resolve absolute path and prevent directory traversal
     const safePath = path.resolve(filePath);
     if (safePath !== PUBLIC_DIR && !safePath.startsWith(PUBLIC_DIR + path.sep)) {
-      res.writeHead(403, securityHeaders({ 'Content-Type': 'text/plain' }));
-      return res.end('Access forbidden');
+      res.writeHead(403, securityHeaders(req, { 'Content-Type': 'text/plain; charset=utf-8' }));
+      return res.end(isHead ? undefined : 'Access forbidden');
     }
 
-    const stats = await fs.stat(safePath);
-    if (!stats.isFile()) {
-      res.writeHead(404, securityHeaders({ 'Content-Type': 'text/plain' }));
-      return res.end('File not found');
-    }
-
+    // Restrict served static files to known web asset extensions
     const ext = path.extname(safePath).toLowerCase();
-    const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+    const contentType = MIME_TYPES[ext];
+    if (!contentType) {
+      res.writeHead(404, securityHeaders(req, { 'Content-Type': 'text/plain; charset=utf-8' }));
+      return res.end(isHead ? undefined : 'File not found');
+    }
 
-    const content = await fs.readFile(safePath);
-    res.writeHead(200, securityHeaders({
+    // Resolve symlinks to prevent escaping PUBLIC_DIR via symbolic links
+    const realTarget = await fs.realpath(safePath);
+    if (realTarget !== REAL_PUBLIC_DIR && !realTarget.startsWith(REAL_PUBLIC_DIR + path.sep)) {
+      res.writeHead(403, securityHeaders(req, { 'Content-Type': 'text/plain; charset=utf-8' }));
+      return res.end(isHead ? undefined : 'Access forbidden');
+    }
+
+    const stats = await fs.stat(realTarget);
+    if (!stats.isFile()) {
+      res.writeHead(404, securityHeaders(req, { 'Content-Type': 'text/plain; charset=utf-8' }));
+      return res.end(isHead ? undefined : 'File not found');
+    }
+
+    const extraHeaders = {
       'Content-Type': contentType,
-      'Content-Length': content.length,
+      'Content-Length': stats.size,
       'Cache-Control': options.noStore ? 'no-store' : 'no-cache'
-    }));
+    };
+    if (ext === '.svg') {
+      // Prevent script execution if an SVG is navigated to directly
+      extraHeaders['Content-Security-Policy'] = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+    }
+
+    if (isHead) {
+      res.writeHead(200, securityHeaders(req, extraHeaders));
+      return res.end();
+    }
+
+    const content = await fs.readFile(realTarget);
+    extraHeaders['Content-Length'] = content.length;
+    res.writeHead(200, securityHeaders(req, extraHeaders));
     res.end(content);
   } catch (err) {
-    if (err.code === 'ENOENT') {
-      res.writeHead(404, securityHeaders({ 'Content-Type': 'text/plain' }));
-      res.end('File not found');
+    if (err.code === 'ENOENT' || err.code === 'ENOTDIR') {
+      res.writeHead(404, securityHeaders(req, { 'Content-Type': 'text/plain; charset=utf-8' }));
+      res.end(isHead ? undefined : 'File not found');
     } else {
-      res.writeHead(500, securityHeaders({ 'Content-Type': 'text/plain' }));
-      res.end('Internal server error');
+      res.writeHead(500, securityHeaders(req, { 'Content-Type': 'text/plain; charset=utf-8' }));
+      res.end(isHead ? undefined : 'Internal server error');
     }
   }
 }
 
-function sendJson(res, statusCode, data, options = {}) {
+function sendJson(req, res, statusCode, data, options = {}) {
   const jsonStr = JSON.stringify(data);
-  const headers = securityHeaders({
+  const headers = securityHeaders(req, {
     'Content-Type': 'application/json; charset=utf-8',
     ...(options.noStore ? { 'Cache-Control': 'no-store' } : {}),
-    ...(options.cors !== false ? {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type'
-    } : {}),
     ...(options.extraHeaders || {})
   });
   res.writeHead(statusCode, headers);
   res.end(jsonStr);
 }
 
-function requireAdminApiAuth(req, res) {
+function requireAdminApiAuth(req, res, options = {}) {
   const config = getAdminConfig();
   if (!config.password) {
-    sendJson(res, 503, {
+    sendJson(req, res, 503, {
       success: false,
-      message: 'Admin portal is locked: ADMIN_PASSWORD is not configured.'
-    }, { cors: false, noStore: true });
+      message: 'Admin portal is currently unavailable.'
+    }, { noStore: true });
     return false;
   }
-  if (!isAdminAuthenticated(req, config)) {
-    sendJson(res, 401, {
+  const auth = authenticateAdmin(req, config);
+  if (auth.rateLimited) {
+    sendJson(req, res, 429, {
+      success: false,
+      message: 'Too many failed sign-in attempts. Please wait 15 minutes and try again.'
+    }, {
+      noStore: true,
+      extraHeaders: { 'Retry-After': String(Math.ceil(LOGIN_WINDOW_MS / 1000)) }
+    });
+    return false;
+  }
+  if (!auth.authenticated) {
+    sendJson(req, res, 401, {
       success: false,
       message: 'Authentication required'
-    }, { cors: false, noStore: true });
+    }, { noStore: true });
+    return false;
+  }
+  if (options.mutation && auth.method === 'cookie' && !isSameOriginHeaderValid(req)) {
+    sendJson(req, res, 403, {
+      success: false,
+      message: 'Cross-origin request rejected'
+    }, { noStore: true });
     return false;
   }
   return true;
 }
 
 async function handleRequest(req, res) {
-  const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const method = String(req.method || 'GET').toUpperCase();
+  let parsedUrl;
+  try {
+    // Parse against a fixed local base so untrusted Host headers cannot throw ERR_INVALID_URL
+    parsedUrl = new URL(req.url || '/', 'http://localhost');
+  } catch (_) {
+    res.writeHead(400, securityHeaders(req, { 'Content-Type': 'text/plain; charset=utf-8' }));
+    return res.end('Bad Request');
+  }
   const pathname = parsedUrl.pathname;
-  const method = req.method.toUpperCase();
 
-  // Handle CORS preflight for public API routes
   if (method === 'OPTIONS') {
-    res.writeHead(204, securityHeaders({
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type'
-    }));
-    return res.end();
+    res.writeHead(405, securityHeaders(req, { 'Content-Type': 'text/plain; charset=utf-8' }));
+    return res.end('Method Not Allowed');
   }
 
   // --- REST API ROUTES ---
@@ -693,18 +913,28 @@ async function handleRequest(req, res) {
       if (pathname === '/api/admin/login' && method === 'POST') {
         const config = getAdminConfig();
         if (!config.password) {
-          return sendJson(res, 503, {
+          return sendJson(req, res, 503, {
             success: false,
-            message: 'Admin portal is locked: ADMIN_PASSWORD is not configured.'
-          }, { cors: false, noStore: true });
+            message: 'Admin portal is currently unavailable.'
+          }, { noStore: true });
+        }
+
+        if (!isSameOriginHeaderValid(req)) {
+          return sendJson(req, res, 403, {
+            success: false,
+            message: 'Cross-origin request rejected'
+          }, { noStore: true });
         }
 
         const ip = getClientIp(req);
         if (isRateLimited(ip)) {
-          return sendJson(res, 429, {
+          return sendJson(req, res, 429, {
             success: false,
             message: 'Too many failed sign-in attempts. Please wait 15 minutes and try again.'
-          }, { cors: false, noStore: true });
+          }, {
+            noStore: true,
+            extraHeaders: { 'Retry-After': String(Math.ceil(LOGIN_WINDOW_MS / 1000)) }
+          });
         }
 
         const body = await parseJsonBody(req);
@@ -713,17 +943,16 @@ async function handleRequest(req, res) {
 
         if (!safeEqual(username, config.username) || !safeEqual(password, config.password)) {
           recordLoginFailure(ip);
-          return sendJson(res, 401, {
+          return sendJson(req, res, 401, {
             success: false,
             message: 'Invalid username or password.'
-          }, { cors: false, noStore: true });
+          }, { noStore: true });
         }
 
         clearLoginFailures(ip);
         const token = signSessionToken(config.username, config);
         const cookie = buildSessionCookie(token, SESSION_TTL_SECONDS, isHttpsRequest(req));
-        return sendJson(res, 200, { success: true }, {
-          cors: false,
+        return sendJson(req, res, 200, { success: true }, {
           noStore: true,
           extraHeaders: { 'Set-Cookie': cookie }
         });
@@ -731,9 +960,19 @@ async function handleRequest(req, res) {
 
       // POST /api/admin/logout
       if (pathname === '/api/admin/logout' && method === 'POST') {
+        if (!isSameOriginHeaderValid(req)) {
+          return sendJson(req, res, 403, {
+            success: false,
+            message: 'Cross-origin request rejected'
+          }, { noStore: true });
+        }
+        const config = getAdminConfig();
+        const cookies = parseCookies(req);
+        if (cookies[SESSION_COOKIE_NAME]) {
+          revokeSessionToken(cookies[SESSION_COOKIE_NAME], config);
+        }
         const cookie = buildSessionCookie('', 0, isHttpsRequest(req));
-        return sendJson(res, 200, { success: true }, {
-          cors: false,
+        return sendJson(req, res, 200, { success: true }, {
           noStore: true,
           extraHeaders: { 'Set-Cookie': cookie }
         });
@@ -742,19 +981,19 @@ async function handleRequest(req, res) {
       // GET /api/ponies
       if (pathname === '/api/ponies' && method === 'GET') {
         const ponies = await readJson(PONIES_FILE, []);
-        return sendJson(res, 200, { success: true, ponies });
+        return sendJson(req, res, 200, { success: true, ponies });
       }
 
       // GET /api/packages
       if (pathname === '/api/packages' && method === 'GET') {
         const pkgData = await readJson(PACKAGES_FILE, { packages: [], addOns: [] });
-        return sendJson(res, 200, { success: true, ...pkgData });
+        return sendJson(req, res, 200, { success: true, ...pkgData });
       }
 
       // GET /api/photos
       if (pathname === '/api/photos' && method === 'GET') {
         const photos = await listGalleryPhotos();
-        return sendJson(res, 200, { success: true, photos });
+        return sendJson(req, res, 200, { success: true, photos });
       }
 
       // GET /api/stats (Admin protected)
@@ -767,7 +1006,7 @@ async function handleRequest(req, res) {
         const revenue = requests
           .filter(r => r.status === 'Confirmed')
           .reduce((sum, r) => sum + (Number(r.estimatedTotal) || 0), 0);
-        return sendJson(res, 200, { success: true, total, pending, confirmed, revenue }, { cors: false, noStore: true });
+        return sendJson(req, res, 200, { success: true, total, pending, confirmed, revenue }, { noStore: true });
       }
 
       // GET /api/requests (Admin protected)
@@ -776,105 +1015,218 @@ async function handleRequest(req, res) {
         const requests = await readJson(REQUESTS_FILE, []);
         // Return latest first
         requests.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-        return sendJson(res, 200, { success: true, requests }, { cors: false, noStore: true });
+        return sendJson(req, res, 200, { success: true, requests }, { noStore: true });
       }
 
       // POST /api/requests (User booking request)
       if (pathname === '/api/requests' && method === 'POST') {
+        if (!isSameOriginHeaderValid(req)) {
+          return sendJson(req, res, 403, {
+            success: false,
+            message: 'Cross-origin request rejected'
+          }, { noStore: true });
+        }
+
+        const ip = getClientIp(req);
+        if (!checkAndRecordBookingAttempt(ip)) {
+          return sendJson(req, res, 429, {
+            success: false,
+            message: 'Too many requests submitted recently. Please wait a few minutes and try again.'
+          }, {
+            noStore: true,
+            extraHeaders: { 'Retry-After': String(Math.ceil(BOOKING_WINDOW_MS / 1000)) }
+          });
+        }
+
         const body = await parseJsonBody(req);
 
         // Validation
         const errors = [];
-        if (!body.parentName || typeof body.parentName !== 'string' || !body.parentName.trim()) {
+        const parentName = typeof body.parentName === 'string' ? body.parentName.trim() : '';
+        const email = typeof body.email === 'string' ? body.email.trim() : '';
+        const phone = typeof body.phone === 'string' ? body.phone.trim() : '';
+        const eventDate = typeof body.eventDate === 'string' ? body.eventDate.trim() : '';
+        const locationAddress = typeof body.locationAddress === 'string' ? body.locationAddress.trim() : '';
+        const packageId = typeof body.packageId === 'string' ? body.packageId.trim() : '';
+
+        if (!parentName) {
           errors.push('Full contact name is required');
+        } else if (parentName.length > 120) {
+          errors.push('Full contact name must be 120 characters or fewer');
         }
-        if (!body.email || typeof body.email !== 'string' || !body.email.includes('@')) {
+
+        if (!email || email.length > 254 || !EMAIL_RE.test(email)) {
           errors.push('Valid email address is required');
         }
-        if (!body.phone || typeof body.phone !== 'string' || body.phone.trim().length < 7) {
+
+        if (!phone || phone.length > 40 || phone.replace(/\D/g, '').length < 7) {
           errors.push('Phone number is required');
         }
-        if (!body.eventDate || typeof body.eventDate !== 'string') {
-          errors.push('Party date is required');
+
+        if (!eventDate || !isValidCalendarDate(eventDate)) {
+          errors.push('Valid party date (YYYY-MM-DD) is required');
         }
-        if (!body.locationAddress || typeof body.locationAddress !== 'string' || !body.locationAddress.trim()) {
+
+        if (!locationAddress) {
           errors.push('Party address or venue location is required');
-        }
-        if (!body.packageId) {
-          errors.push('Please select a party package');
-        }
-
-        if (errors.length > 0) {
-          return sendJson(res, 400, {
-            success: false,
-            message: 'Validation failed',
-            errors
-          });
+        } else if (locationAddress.length > 300) {
+          errors.push('Party address or venue location must be 300 characters or fewer');
         }
 
-        // Fetch package & add-on pricing to calculate estimated total
         const pkgData = await readJson(PACKAGES_FILE, { packages: [], addOns: [] });
-        const selectedPackage = pkgData.packages.find(p => p.id === body.packageId) || {
-          id: body.packageId,
-          name: 'Custom Package',
-          price: 250
-        };
+        const selectedPackage = packageId ? pkgData.packages.find(p => p.id === packageId) : null;
+        if (!selectedPackage) {
+          errors.push('Please select a valid party package');
+        }
 
-        let calculatedTotal = selectedPackage.price;
-        const addOnsList = Array.isArray(body.addOns) ? body.addOns : [];
-        for (const addOnId of addOnsList) {
+        const childName = typeof body.childName === 'string' && body.childName.trim()
+          ? body.childName.trim()
+          : 'Birthday Star';
+        if (childName.length > 100) {
+          errors.push('Rider name must be 100 characters or fewer');
+        }
+
+        let childAge = null;
+        if (body.childAge !== undefined && body.childAge !== null && body.childAge !== '') {
+          const parsedAge = Number(body.childAge);
+          if (!Number.isInteger(parsedAge) || parsedAge < 1 || parsedAge > 120) {
+            errors.push('Rider age must be a whole number between 1 and 120');
+          } else {
+            childAge = parsedAge;
+          }
+        }
+
+        let estimatedKids = 10;
+        if (body.estimatedKids !== undefined && body.estimatedKids !== null && body.estimatedKids !== '') {
+          const parsedKids = Number(body.estimatedKids);
+          if (!Number.isInteger(parsedKids) || parsedKids < 1 || parsedKids > 500) {
+            errors.push('Estimated riders must be a whole number between 1 and 500');
+          } else {
+            estimatedKids = parsedKids;
+          }
+        }
+
+        const eventTime = typeof body.eventTime === 'string' && body.eventTime.trim()
+          ? body.eventTime.trim()
+          : 'Afternoon (1:00 PM - 3:00 PM)';
+        if (eventTime.length > 100) {
+          errors.push('Preferred time must be 100 characters or fewer');
+        }
+
+        const surfaceType = typeof body.surfaceType === 'string' ? body.surfaceType.trim() : '';
+        if (surfaceType.length > 100) {
+          errors.push('Surface type must be 100 characters or fewer');
+        }
+
+        const partyTheme = typeof body.partyTheme === 'string' ? body.partyTheme.trim() : '';
+        if (partyTheme.length > 150) {
+          errors.push('Party theme must be 150 characters or fewer');
+        }
+
+        const specialRequests = typeof body.specialRequests === 'string' ? body.specialRequests.trim() : '';
+        if (specialRequests.length > 2000) {
+          errors.push('Special requests must be 2000 characters or fewer');
+        }
+
+        const selectedPonies = Array.isArray(body.selectedPonies)
+          ? body.selectedPonies
+              .filter(p => typeof p === 'string' && p.trim())
+              .map(p => p.trim().slice(0, 80))
+              .slice(0, 20)
+          : [];
+
+        const rawAddOns = Array.isArray(body.addOns) ? body.addOns : [];
+        const addOnsList = [];
+        let calculatedTotal = selectedPackage ? selectedPackage.price : 0;
+        const seenAddOns = new Set();
+        for (const addOnId of rawAddOns) {
+          if (typeof addOnId !== 'string' || seenAddOns.has(addOnId)) continue;
           const match = pkgData.addOns.find(a => a.id === addOnId);
           if (match) {
+            seenAddOns.add(addOnId);
+            addOnsList.push(match.id);
             calculatedTotal += match.price;
           }
         }
 
-        const newId = `REQ-${Math.floor(1000 + Math.random() * 9000)}`;
-        const newBooking = {
-          id: newId,
-          createdAt: new Date().toISOString(),
-          parentName: body.parentName.trim(),
-          email: body.email.trim(),
-          phone: body.phone.trim(),
-          childName: body.childName ? body.childName.trim() : 'Birthday Star',
-          childAge: body.childAge ? Number(body.childAge) : null,
-          eventDate: body.eventDate,
-          eventTime: body.eventTime || 'Afternoon (1:00 PM - 3:00 PM)',
-          locationAddress: body.locationAddress.trim(),
-          surfaceType: body.surfaceType ? String(body.surfaceType).trim() : '',
-          estimatedKids: body.estimatedKids ? Number(body.estimatedKids) : 10,
-          packageId: selectedPackage.id,
-          packageName: selectedPackage.name,
-          selectedPonies: Array.isArray(body.selectedPonies) ? body.selectedPonies : [],
-          addOns: addOnsList,
-          partyTheme: body.partyTheme ? body.partyTheme.trim() : '',
-          specialRequests: body.specialRequests ? body.specialRequests.trim() : '',
-          status: 'Pending',
-          estimatedTotal: calculatedTotal
-        };
+        if (errors.length > 0) {
+          return sendJson(req, res, 400, {
+            success: false,
+            message: 'Validation failed',
+            errors
+          }, { noStore: true });
+        }
 
-        await withRequestsLock(async () => {
+        const created = await withRequestsLock(async () => {
           const currentRequests = await readJson(REQUESTS_FILE, []);
+          if (currentRequests.length >= MAX_STORED_REQUESTS) {
+            return { limitReached: true };
+          }
+          const existingIds = new Set(currentRequests.map(r => r.id));
+          let newId;
+          do {
+            newId = `REQ-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+          } while (existingIds.has(newId));
+
+          const newBooking = {
+            id: newId,
+            createdAt: new Date().toISOString(),
+            parentName,
+            email,
+            phone,
+            childName,
+            childAge,
+            eventDate,
+            eventTime,
+            locationAddress,
+            surfaceType,
+            estimatedKids,
+            packageId: selectedPackage.id,
+            packageName: selectedPackage.name,
+            selectedPonies,
+            addOns: addOnsList,
+            partyTheme,
+            specialRequests,
+            status: 'Pending',
+            estimatedTotal: calculatedTotal
+          };
+
           currentRequests.unshift(newBooking);
           await writeJson(REQUESTS_FILE, currentRequests);
+          return { booking: newBooking };
         });
 
-        console.log(`[PonyPals757] New party request created: ${newBooking.id} by ${newBooking.parentName}`);
+        if (created.limitReached) {
+          return sendJson(req, res, 503, {
+            success: false,
+            message: 'We are temporarily unable to accept new requests. Please call us directly.'
+          }, { noStore: true });
+        }
 
-        return sendJson(res, 201, {
+        console.log(`[PonyPals757] New party request created: ${created.booking.id} by ${sanitizeForLog(created.booking.parentName)}`);
+
+        return sendJson(req, res, 201, {
           success: true,
           message: 'Hooray! Your party request has been received. We will contact you within 24 hours to confirm!',
-          booking: newBooking
-        });
+          booking: created.booking
+        }, { noStore: true });
       }
 
       // PATCH /api/requests/:id (Admin protected)
       if (pathname.startsWith('/api/requests/') && method === 'PATCH') {
-        if (!requireAdminApiAuth(req, res)) return;
-        const id = decodeURIComponent(pathname.slice('/api/requests/'.length));
+        if (!requireAdminApiAuth(req, res, { mutation: true })) return;
+        let id;
+        try {
+          id = decodeURIComponent(pathname.slice('/api/requests/'.length));
+        } catch (_) {
+          return sendJson(req, res, 400, { success: false, message: 'Invalid request ID' }, { noStore: true });
+        }
         const body = await parseJsonBody(req);
         if (body.status !== undefined && !ALLOWED_STATUSES.has(body.status)) {
-          return sendJson(res, 400, { success: false, message: 'Invalid status value' }, { cors: false, noStore: true });
+          return sendJson(req, res, 400, { success: false, message: 'Invalid status value' }, { noStore: true });
+        }
+        if (body.notes !== undefined && (typeof body.notes !== 'string' || body.notes.length > 2000)) {
+          return sendJson(req, res, 400, { success: false, message: 'Notes must be a string of 2000 characters or fewer' }, { noStore: true });
         }
 
         const updatedBooking = await withRequestsLock(async () => {
@@ -890,16 +1242,21 @@ async function handleRequest(req, res) {
         });
 
         if (!updatedBooking) {
-          return sendJson(res, 404, { success: false, message: 'Request not found' }, { cors: false, noStore: true });
+          return sendJson(req, res, 404, { success: false, message: 'Request not found' }, { noStore: true });
         }
 
-        return sendJson(res, 200, { success: true, booking: updatedBooking }, { cors: false, noStore: true });
+        return sendJson(req, res, 200, { success: true, booking: updatedBooking }, { noStore: true });
       }
 
       // DELETE /api/requests/:id (Admin protected)
       if (pathname.startsWith('/api/requests/') && method === 'DELETE') {
-        if (!requireAdminApiAuth(req, res)) return;
-        const id = decodeURIComponent(pathname.slice('/api/requests/'.length));
+        if (!requireAdminApiAuth(req, res, { mutation: true })) return;
+        let id;
+        try {
+          id = decodeURIComponent(pathname.slice('/api/requests/'.length));
+        } catch (_) {
+          return sendJson(req, res, 400, { success: false, message: 'Invalid request ID' }, { noStore: true });
+        }
 
         const deleted = await withRequestsLock(async () => {
           const currentRequests = await readJson(REQUESTS_FILE, []);
@@ -910,80 +1267,124 @@ async function handleRequest(req, res) {
         });
 
         if (!deleted) {
-          return sendJson(res, 404, { success: false, message: 'Request not found' }, { cors: false, noStore: true });
+          return sendJson(req, res, 404, { success: false, message: 'Request not found' }, { noStore: true });
         }
 
-        return sendJson(res, 200, { success: true, message: 'Request deleted successfully' }, { cors: false, noStore: true });
+        return sendJson(req, res, 200, { success: true, message: 'Request deleted successfully' }, { noStore: true });
       }
 
-      return sendJson(res, 404, { success: false, message: 'API route not found' });
+      return sendJson(req, res, 404, { success: false, message: 'API route not found' }, { noStore: true });
     } catch (apiErr) {
+      if (apiErr && typeof apiErr.statusCode === 'number' && apiErr.statusCode >= 400 && apiErr.statusCode < 500) {
+        return sendJson(req, res, apiErr.statusCode, { success: false, message: apiErr.message }, { noStore: true });
+      }
       console.error('API Error:', apiErr);
-      return sendJson(res, 500, { success: false, message: apiErr.message || 'Server error' });
+      return sendJson(req, res, 500, { success: false, message: 'Internal server error' }, { noStore: true });
     }
   }
 
   // --- STATIC WEB PAGES & ASSETS ---
   if (method === 'GET' || method === 'HEAD') {
-    let staticPath = pathname;
+    let decodedPath;
     try {
-      staticPath = path.posix.normalize(decodeURIComponent(pathname));
+      decodedPath = decodeURIComponent(pathname);
     } catch (_) {
-      res.writeHead(400, securityHeaders({ 'Content-Type': 'text/plain' }));
-      return res.end('Bad Request');
+      res.writeHead(400, securityHeaders(req, { 'Content-Type': 'text/plain; charset=utf-8' }));
+      return res.end(method === 'HEAD' ? undefined : 'Bad Request');
+    }
+
+    if (decodedPath.includes('\0')) {
+      res.writeHead(400, securityHeaders(req, { 'Content-Type': 'text/plain; charset=utf-8' }));
+      return res.end(method === 'HEAD' ? undefined : 'Bad Request');
+    }
+
+    const staticPath = path.posix.normalize(decodedPath);
+
+    // Block hidden files / dotfiles (e.g. /.env, /.git, /images/.DS_Store)
+    const segments = staticPath.split('/').filter(Boolean);
+    if (segments.some(seg => seg.startsWith('.'))) {
+      res.writeHead(404, securityHeaders(req, { 'Content-Type': 'text/plain; charset=utf-8' }));
+      return res.end(method === 'HEAD' ? undefined : 'File not found');
     }
 
     if (staticPath === '/' || staticPath === '/index.html') {
-      return serveStatic(res, path.join(PUBLIC_DIR, 'index.html'));
+      return serveStatic(req, res, path.join(PUBLIC_DIR, 'index.html'));
     }
 
     if (staticPath === '/photos' || staticPath === '/photos/' || staticPath === '/photos.html') {
-      return serveStatic(res, path.join(PUBLIC_DIR, 'photos.html'));
+      return serveStatic(req, res, path.join(PUBLIC_DIR, 'photos.html'));
     }
 
     if (staticPath === '/logo') {
       const logoPath = findCustomLogoPath();
       if (!logoPath) {
-        res.writeHead(404, securityHeaders({ 'Content-Type': 'text/plain', 'Cache-Control': 'no-cache' }));
-        return res.end('Custom logo not configured');
+        res.writeHead(404, securityHeaders(req, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-cache' }));
+        return res.end(method === 'HEAD' ? undefined : 'Custom logo not configured');
       }
-      return serveStatic(res, logoPath);
+      return serveStatic(req, res, logoPath);
     }
 
     if (staticPath === '/admin' || staticPath === '/admin/' || staticPath === '/admin.html') {
       const config = getAdminConfig();
       if (!config.password) {
-        return sendHtml(res, 503, renderAdminUnconfiguredPage());
+        return sendHtml(req, res, 503, renderAdminUnconfiguredPage());
       }
-      if (!isAdminAuthenticated(req, config)) {
+      const auth = authenticateAdmin(req, config);
+      if (auth.rateLimited) {
+        res.writeHead(429, securityHeaders(req, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Retry-After': String(Math.ceil(LOGIN_WINDOW_MS / 1000))
+        }));
+        return res.end(method === 'HEAD' ? undefined : 'Too many failed sign-in attempts. Please wait 15 minutes and try again.');
+      }
+      if (!auth.authenticated) {
         if (staticPath === '/admin.html') {
-          res.writeHead(302, securityHeaders({ Location: '/admin', 'Cache-Control': 'no-store' }));
+          res.writeHead(302, securityHeaders(req, { Location: '/admin', 'Cache-Control': 'no-store' }));
           return res.end();
         }
-        return sendHtml(res, 200, renderAdminLoginPage());
+        return sendHtml(req, res, 200, renderAdminLoginPage());
       }
-      return serveStatic(res, path.join(PUBLIC_DIR, 'admin.html'), { noStore: true });
+      return serveStatic(req, res, path.join(PUBLIC_DIR, 'admin.html'), { noStore: true });
     }
 
     if (staticPath === '/js/admin.js') {
       const config = getAdminConfig();
-      if (!config.password || !isAdminAuthenticated(req, config)) {
-        res.writeHead(401, securityHeaders({ 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' }));
-        return res.end('Authentication required');
+      if (!config.password) {
+        res.writeHead(503, securityHeaders(req, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }));
+        return res.end(method === 'HEAD' ? undefined : 'Service unavailable');
       }
-      return serveStatic(res, path.join(PUBLIC_DIR, 'js', 'admin.js'), { noStore: true });
+      const auth = authenticateAdmin(req, config);
+      if (auth.rateLimited) {
+        res.writeHead(429, securityHeaders(req, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Retry-After': String(Math.ceil(LOGIN_WINDOW_MS / 1000))
+        }));
+        return res.end(method === 'HEAD' ? undefined : 'Too many failed sign-in attempts');
+      }
+      if (!auth.authenticated) {
+        res.writeHead(401, securityHeaders(req, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }));
+        return res.end(method === 'HEAD' ? undefined : 'Authentication required');
+      }
+      return serveStatic(req, res, path.join(PUBLIC_DIR, 'js', 'admin.js'), { noStore: true });
     }
 
     // Static asset request
     const candidatePath = path.join(PUBLIC_DIR, staticPath);
-    return serveStatic(res, candidatePath);
+    return serveStatic(req, res, candidatePath);
   }
 
-  res.writeHead(405, securityHeaders({ 'Content-Type': 'text/plain' }));
+  res.writeHead(405, securityHeaders(req, { 'Content-Type': 'text/plain; charset=utf-8' }));
   res.end('Method Not Allowed');
 }
 
 const server = http.createServer(handleRequest);
+// Harden HTTP timeouts against slowloris / slow-read attacks while remaining compatible with Caddy reverse_proxy
+server.headersTimeout = 15000;
+server.requestTimeout = 30000;
+server.keepAliveTimeout = 65000;
+server.maxHeadersCount = 100;
 
 if (require.main === module) {
   const adminConfigured = Boolean(getAdminConfig().password);
@@ -1005,5 +1406,10 @@ handleRequest.parseEnvContent = parseEnvContent;
 handleRequest.loadDotEnv = loadDotEnv;
 handleRequest.HOST = HOST;
 handleRequest.PORT = PORT;
+handleRequest._resetRateLimits = () => {
+  loginAttempts.clear();
+  bookingAttempts.clear();
+  revokedTokens.clear();
+};
 
 module.exports = handleRequest;

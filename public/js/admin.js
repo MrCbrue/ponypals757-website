@@ -68,18 +68,22 @@ document.addEventListener('DOMContentLoaded', () => {
       const ponies = r.selectedPonies?.length ? `<div class="muted">Ponies: ${esc(r.selectedPonies.join(', '))}</div>` : '';
       const extras = r.addOns?.length ? `<div class="muted">Extras: ${esc(r.addOns.join(', '))}</div>` : '';
       const child = r.childName && r.childName !== 'Birthday Star' ? esc(r.childName) : 'Rider';
-      const status = String(r.status || 'Pending');
+      const allowedStatuses = ['Pending', 'Confirmed', 'Completed', 'Cancelled'];
+      const rawStatus = String(r.status || 'Pending');
+      const status = allowedStatuses.includes(rawStatus) ? rawStatus : 'Pending';
+      const safeTel = String(r.phone || '').replace(/[^0-9+#*,-]/g, '');
+      const safeMailto = encodeURIComponent(String(r.email || '').trim());
 
       return `
         <tr>
           <td>
             <div class="ref-id">${esc(r.id)}</div>
-            <div class="muted">Received ${received}</div>
+            <div class="muted">Received ${esc(received)}</div>
           </td>
           <td>
             <div class="strong">${esc(r.parentName)}</div>
-            <div><a href="tel:${esc(r.phone)}">${esc(r.phone)}</a></div>
-            <div><a href="mailto:${esc(r.email)}">${esc(r.email)}</a></div>
+            <div><a href="tel:${esc(safeTel)}">${esc(r.phone)}</a></div>
+            <div><a href="mailto:${esc(safeMailto)}">${esc(r.email)}</a></div>
           </td>
           <td>
             <div class="strong">${esc(r.packageName)}</div>
@@ -96,7 +100,7 @@ document.addEventListener('DOMContentLoaded', () => {
           <td>
             <span class="status status-${status.toLowerCase()}">${esc(status)}</span>
             <select class="status-select" data-id="${esc(r.id)}" aria-label="Change status">
-              ${['Pending', 'Confirmed', 'Completed', 'Cancelled'].map(s =>
+              ${allowedStatuses.map(s =>
                 `<option ${s === status ? 'selected' : ''}>${s}</option>`).join('')}
             </select>
             <button class="delete-btn" data-id="${esc(r.id)}">Delete</button>

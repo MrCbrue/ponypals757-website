@@ -68,16 +68,18 @@ document.addEventListener('DOMContentLoaded', () => {
   updateTotal();
 
   // ----- Links elsewhere on the page that pre-fill the form -----
+  const cssEsc = (v) => (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(String(v || '')) : String(v || '').replace(/["\\]/g, '\\$&');
+
   document.querySelectorAll('.pick-pony').forEach(link => {
     link.addEventListener('click', () => {
-      const cb = form.querySelector(`input[name="selectedPonies"][value="${link.dataset.pony}"]`);
+      const cb = form.querySelector(`input[name="selectedPonies"][value="${cssEsc(link.dataset.pony)}"]`);
       if (cb) cb.checked = true;
     });
   });
 
   document.querySelectorAll('.pick-pkg').forEach(link => {
     link.addEventListener('click', () => {
-      const radio = form.querySelector(`input[name="packageId"][value="${link.dataset.pkg}"]`);
+      const radio = form.querySelector(`input[name="packageId"][value="${cssEsc(link.dataset.pkg)}"]`);
       if (radio) {
         radio.checked = true;
         updateTotal();

@@ -19,6 +19,12 @@ You can also put `ADMIN_PASSWORD` (and optional `ADMIN_USER`, `ADMIN_SESSION_SEC
 npm test           # runs against a temp copy of the data, never the real bookings
 ```
 
+## Deploying with Caddy (automatic HTTPS)
+
+1. Keep the Node.js app bound to loopback (`HOST=127.0.0.1`, `PORT=3000`) and set a strong `ADMIN_PASSWORD` plus a random `ADMIN_SESSION_SECRET` (e.g., `openssl rand -hex 32`) in `.env` with `chmod 600 .env`.
+2. Copy `Caddyfile.example` to `/etc/caddy/Caddyfile`, replace `ponypals757.com` with your domain, and reload Caddy.
+3. Caddy's autocert automatically provisions and renews TLS certificates and redirects HTTP to HTTPS. Behind Caddy on loopback, `server.js` trusts `X-Forwarded-Proto` (setting `Secure` session cookies and HSTS) and uses the rightmost `X-Forwarded-For` address for rate limiting so spoofed headers cannot bypass brute-force or spam limits.
+
 ## What's on the site
 
 - **Packages & request form**: Pony Party, Lesson, Pony Play Date, Pony Ride, and Pony Rental for Photos, with date/time, client-decided location notes, and confirmation reference numbers.
