@@ -1,4 +1,5 @@
 const http = require('node:http');
+const net = require('node:net');
 const fs = require('node:fs/promises');
 const fsSync = require('node:fs');
 const path = require('node:path');
@@ -6,11 +7,34 @@ const crypto = require('node:crypto');
 const os = require('node:os');
 
 // Lightweight .env loader (does not override non-empty environment variables)
+function safeHomedir() {
+  try {
+    return os.homedir();
+  } catch (_) {
+    return (process.env.HOME || '').trim();
+  }
+}
+
 function expandHomePath(p) {
-  if (!p) return p;
-  if (p === '~') return os.homedir();
-  if (p.startsWith('~/')) return path.join(os.homedir(), p.slice(2));
-  return p;
+  const cleaned = String(p ?? '').replace(/\r+$/, '').trim();
+  if (!cleaned) return '';
+  if (cleaned === '~') return safeHomedir() || cleaned;
+  if (cleaned.startsWith('~/')) {
+    const home = safeHomedir();
+    return home ? path.join(home, cleaned.slice(2)) : cleaned;
+  }
+  return cleaned;
+}
+
+function isShellHostnameCollision(val) {
+  const trimmed = String(val ?? '').replace(/\r+$/, '').trim();
+  if (!trimmed) return false;
+  if (net.isIP(trimmed) !== 0 || trimmed.toLowerCase() === 'localhost') return false;
+  try {
+    return trimmed === os.hostname();
+  } catch (_) {
+    return false;
+  }
 }
 
 function parseEnvContent(content) {
@@ -29,7 +53,7 @@ function parseEnvContent(content) {
 
     let val = line.slice(eqIdx + 1).trim();
     const quote = val[0];
-    if (quote === '"' || quote === "'") {
+    if (quote === '"' || quote === "'" || quote === '`') {
       let parsed = '';
       let closed = false;
       for (let i = 1; i < val.length; i++) {
@@ -59,33 +83,83 @@ function parseEnvContent(content) {
 }
 
 function loadDotEnv(explicitPaths = null) {
-  const candidates = explicitPaths || [
-    process.env.PONYPALS_ENV_FILE,
-    path.join(__dirname, '.env'),
-    path.join(process.cwd(), '.env')
-  ].filter(Boolean);
+  const explicitEnvFile = expandHomePath(process.env.PONYPALS_ENV_FILE || '');
+  const candidates = explicitPaths
+    ? explicitPaths.map(p => ({ path: expandHomePath(p), required: false })).filter(c => c.path)
+    : [
+        explicitEnvFile ? { path: explicitEnvFile, required: true } : null,
+        { path: path.join(process.cwd(), '.env'), required: false },
+        { path: path.join(__dirname, '.env'), required: false }
+      ].filter(Boolean);
 
+  // On Linux (e.g. zsh, VPS, containers), HOST is often pre-set by the shell to os.hostname()
+  const hadShellHostCollision = isShellHostnameCollision(process.env.HOST);
+  const loadedFiles = [];
   const seen = new Set();
+
   for (const candidate of candidates) {
+    const resolved = path.resolve(candidate.path);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+
+    let stat;
     try {
-      const resolved = path.resolve(expandHomePath(candidate));
-      if (seen.has(resolved)) continue;
-      seen.add(resolved);
-      if (!fsSync.existsSync(resolved)) continue;
+      stat = fsSync.statSync(resolved);
+    } catch (err) {
+      if (candidate.required) {
+        console.warn(`[PonyPals757] Warning: PONYPALS_ENV_FILE could not be accessed (${resolved}): ${err.message}`);
+      } else if (err && err.code && err.code !== 'ENOENT') {
+        console.warn(`[PonyPals757] Warning: could not access env file ${resolved}: ${err.message}`);
+      }
+      continue;
+    }
+
+    if (!stat.isFile()) {
+      if (candidate.required) {
+        console.warn(`[PonyPals757] Warning: PONYPALS_ENV_FILE is not a regular file: ${resolved}`);
+      }
+      continue;
+    }
+
+    try {
       const parsed = parseEnvContent(fsSync.readFileSync(resolved, 'utf-8'));
       for (const [key, val] of Object.entries(parsed)) {
-        if (process.env[key] === undefined || process.env[key] === '') {
+        const current = process.env[key];
+        const isEmpty = current === undefined || String(current).replace(/\r+$/, '') === '';
+        const allowHostOverride = key === 'HOST' && hadShellHostCollision && isShellHostnameCollision(current);
+        if (isEmpty || allowHostOverride) {
           process.env[key] = val;
         }
       }
-    } catch (_) {}
+      loadedFiles.push(resolved);
+    } catch (err) {
+      console.warn(`[PonyPals757] Warning: could not read env file ${resolved}: ${err.message}`);
+    }
   }
-}
-loadDotEnv();
 
-const HOST = (process.env.HOST || '').trim() || '127.0.0.1';
-const parsedPort = Number.parseInt((process.env.PORT || '').trim(), 10);
-const PORT = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : 3000;
+  return loadedFiles;
+}
+const LOADED_ENV_FILES = loadDotEnv();
+
+function resolveBindHost() {
+  const explicit = (process.env.PONYPALS_HOST || '').replace(/\r+$/, '').trim();
+  if (explicit) return explicit;
+  const hostEnv = (process.env.HOST || '').replace(/\r+$/, '').trim();
+  if (!hostEnv) return '127.0.0.1';
+  if (isShellHostnameCollision(hostEnv)) {
+    return '127.0.0.1';
+  }
+  return hostEnv;
+}
+
+function resolveBindPort() {
+  const raw = (process.env.PONYPALS_PORT || process.env.PORT || '').replace(/\r+$/, '').trim();
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isInteger(parsed) && parsed > 0 && parsed <= 65535 ? parsed : 3000;
+}
+
+const HOST = resolveBindHost();
+const PORT = resolveBindPort();
 const DATA_DIR = path.join(__dirname, 'data');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const REAL_PUBLIC_DIR = (() => {
@@ -199,9 +273,9 @@ function withRequestsLock(fn) {
 // Auth & security helpers
 function getAdminConfig() {
   return {
-    username: (process.env.ADMIN_USER || '').trim() || 'admin',
-    password: process.env.ADMIN_PASSWORD || '',
-    sessionSecret: process.env.ADMIN_SESSION_SECRET || ''
+    username: (process.env.ADMIN_USER || '').replace(/\r+$/, '').trim() || 'admin',
+    password: (process.env.ADMIN_PASSWORD || '').replace(/\r+$/, ''),
+    sessionSecret: (process.env.ADMIN_SESSION_SECRET || '').replace(/\r+$/, '')
   };
 }
 
@@ -1388,9 +1462,16 @@ server.maxHeadersCount = 100;
 
 if (require.main === module) {
   const adminConfigured = Boolean(getAdminConfig().password);
+  server.on('error', err => {
+    console.error(`[PonyPals757] Failed to start server on http://${HOST}:${PORT}: ${err.message}`);
+    process.exit(1);
+  });
   server.listen(PORT, HOST, () => {
     console.log(`====================================================`);
     console.log(`PonyPals757 Server listening on http://${HOST}:${PORT}`);
+    if (LOADED_ENV_FILES.length > 0) {
+      console.log(`Env loaded from: ${LOADED_ENV_FILES.join(', ')}`);
+    }
     console.log(`Website: http://${HOST}:${PORT}`);
     console.log(`Photos: http://${HOST}:${PORT}/photos`);
     console.log(`Admin Dashboard: http://${HOST}:${PORT}/admin (${adminConfigured ? 'auth enabled' : 'LOCKED - set ADMIN_PASSWORD'})`);
@@ -1404,6 +1485,8 @@ handleRequest.readJson = readJson;
 handleRequest.writeJson = writeJson;
 handleRequest.parseEnvContent = parseEnvContent;
 handleRequest.loadDotEnv = loadDotEnv;
+handleRequest.resolveBindHost = resolveBindHost;
+handleRequest.resolveBindPort = resolveBindPort;
 handleRequest.HOST = HOST;
 handleRequest.PORT = PORT;
 handleRequest._resetRateLimits = () => {

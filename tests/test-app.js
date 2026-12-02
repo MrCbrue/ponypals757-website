@@ -16,7 +16,7 @@ process.on('exit', () => {
   try { fs.unlinkSync(tmpRequestsFile); } catch (_) { /* already gone */ }
 });
 
-const { handleRequest, HOST, parseEnvContent, loadDotEnv, _resetRateLimits } = require('../server.js');
+const { handleRequest, HOST, parseEnvContent, loadDotEnv, resolveBindHost, resolveBindPort, _resetRateLimits } = require('../server.js');
 
 class MockRequest extends EventEmitter {
   constructor(method, url, body = null, headers = {}, options = {}) {
@@ -301,25 +301,58 @@ async function runTests() {
       'export ADMIN_USER=ponyowner\n' +
       'PORT=3001 # local port\n' +
       'ADMIN_PASSWORD="my#secret=pass" # trailing comment\n' +
-      "SINGLE_QUOTED='hello world' # another comment\n"
+      "SINGLE_QUOTED='hello world' # another comment\n" +
+      'BACKTICK_QUOTED=`value with "double" and \'single\' quotes`\n'
     );
     assert(parsedEnv.ADMIN_USER === 'ponyowner', 'Parses export prefix and strips UTF-8 BOM');
     assert(parsedEnv.PORT === '3001', 'Strips inline comment from unquoted value');
     assert(parsedEnv.ADMIN_PASSWORD === 'my#secret=pass', 'Preserves # and = inside quoted value and strips trailing comment');
     assert(parsedEnv.SINGLE_QUOTED === 'hello world', 'Parses single-quoted value with trailing comment');
+    assert(parsedEnv.BACKTICK_QUOTED === 'value with "double" and \'single\' quotes', 'Parses backtick-quoted value');
 
     const tmpEnvFile = path.join(os.tmpdir(), `ponypals-test-env-${process.pid}.env`);
-    fs.writeFileSync(tmpEnvFile, 'PONYPALS_TEST_VAR=from_file\nPONYPALS_EMPTY_OVERRIDE=filled_from_file\nADMIN_USER=should_not_override\n', 'utf-8');
+    fs.writeFileSync(tmpEnvFile, 'PONYPALS_TEST_VAR=from_file\nPONYPALS_EMPTY_OVERRIDE=filled_from_file\nADMIN_USER=should_not_override\nHOST=127.0.0.1\n', 'utf-8');
+    const prevHostEnv = process.env.HOST;
+    const prevPonyHost = process.env.PONYPALS_HOST;
+    const prevPonyPort = process.env.PONYPALS_PORT;
     delete process.env.PONYPALS_TEST_VAR;
-    process.env.PONYPALS_EMPTY_OVERRIDE = '';
+    process.env.PONYPALS_EMPTY_OVERRIDE = '\r';
+    process.env.HOST = os.hostname();
     try {
-      loadDotEnv([tmpEnvFile]);
+      assert(resolveBindHost() === '127.0.0.1', 'Ignores Linux shell HOST matching os.hostname() and defaults to 127.0.0.1');
+      const loaded = loadDotEnv([tmpEnvFile]);
+      assert(loaded.length === 1 && loaded[0] === path.resolve(tmpEnvFile), 'loadDotEnv returns list of loaded env files');
       assert(process.env.PONYPALS_TEST_VAR === 'from_file', 'loadDotEnv loads unset variable from file');
-      assert(process.env.PONYPALS_EMPTY_OVERRIDE === 'filled_from_file', 'loadDotEnv fills empty-string env variable from file');
+      assert(process.env.PONYPALS_EMPTY_OVERRIDE === 'filled_from_file', 'loadDotEnv fills empty/CR-only env variable from file');
       assert(process.env.ADMIN_USER === 'owner', 'loadDotEnv does not override non-empty process.env');
+      assert(process.env.HOST === '127.0.0.1', 'loadDotEnv overrides shell HOST hostname collision with .env HOST');
+
+      process.env.PONYPALS_HOST = '127.0.0.2\r';
+      process.env.PONYPALS_PORT = '4123\r';
+      assert(resolveBindHost() === '127.0.0.2', 'PONYPALS_HOST overrides HOST and strips trailing CR');
+      assert(resolveBindPort() === 4123, 'PONYPALS_PORT overrides PORT and strips trailing CR');
+
+      // CRLF trailing \r in ADMIN_PASSWORD (e.g. Windows-edited .env sourced on Linux)
+      const savedPassForCr = process.env.ADMIN_PASSWORD;
+      process.env.ADMIN_PASSWORD = 'correct-horse-battery-staple\r';
+      try {
+        const resCrLogin = await simulate('POST', '/api/admin/login', {
+          username: 'owner',
+          password: 'correct-horse-battery-staple'
+        });
+        assert(resCrLogin.statusCode === 200, 'Login succeeds even if ADMIN_PASSWORD in env has trailing CR');
+      } finally {
+        process.env.ADMIN_PASSWORD = savedPassForCr;
+      }
     } finally {
       delete process.env.PONYPALS_TEST_VAR;
       delete process.env.PONYPALS_EMPTY_OVERRIDE;
+      if (prevHostEnv === undefined) delete process.env.HOST;
+      else process.env.HOST = prevHostEnv;
+      if (prevPonyHost === undefined) delete process.env.PONYPALS_HOST;
+      else process.env.PONYPALS_HOST = prevPonyHost;
+      if (prevPonyPort === undefined) delete process.env.PONYPALS_PORT;
+      else process.env.PONYPALS_PORT = prevPonyPort;
       try { fs.unlinkSync(tmpEnvFile); } catch (_) {}
     }
 
