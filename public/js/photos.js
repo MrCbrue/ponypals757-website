@@ -5,14 +5,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   const gallery = document.getElementById('photoGallery');
   if (!gallery) return;
 
-  function esc(str) {
-    return String(str ?? '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#039;');
-  }
+  const esc = window.PonyPals.escapeHtml;
 
   try {
     const res = await fetch('/api/photos', { cache: 'no-cache' });

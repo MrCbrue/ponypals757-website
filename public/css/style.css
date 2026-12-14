@@ -1,4 +1,4 @@
-/* PonyPals Party Rides
+/* PonyPals757
    Flat, print-inspired palette: paper, ink, barn red, pasture green.
    No gradients, no emoji icons, minimal shadows. */
 
@@ -21,16 +21,10 @@
 
   --radius: 4px;
   --radius-lg: 6px;
+  --shadow-md: 0 2px 6px rgba(43, 36, 32, 0.08);
 
   --serif: 'Young Serif', Georgia, 'Times New Roman', serif;
   --sans: 'Karla', 'Segoe UI', Helvetica, Arial, sans-serif;
-
-  /* Legacy tokens still referenced by the admin page */
-  --border-color: var(--line);
-  --radius-sm: var(--radius);
-  --radius-md: var(--radius-lg);
-  --shadow-sm: 0 1px 2px rgba(43, 36, 32, 0.06);
-  --shadow-md: 0 2px 6px rgba(43, 36, 32, 0.08);
 }
 
 *,
@@ -303,8 +297,6 @@ img { display: block; max-width: 100%; }
   color: rgba(255, 255, 255, 0.85);
 }
 
-.photo-fallback.dark { color: rgba(43, 36, 32, 0.55); }
-
 .hero-photo { aspect-ratio: 5 / 6; --coat: var(--pasture); }
 
 .hero-photo .photo-fallback {
@@ -315,19 +307,6 @@ img { display: block; max-width: 100%; }
   padding: 32px;
   font-size: clamp(2rem, 3.4vw, 2.8rem);
   color: var(--hay);
-}
-
-.hero-photo .photo-fallback small {
-  font-family: var(--sans);
-  font-size: 0.9rem;
-  color: #c9d3bf;
-  margin-top: 14px;
-}
-
-.photo-caption {
-  font-size: 0.88rem;
-  color: var(--ink-faint);
-  margin-top: 10px;
 }
 
 /* ---------- How it works ---------- */
@@ -364,24 +343,6 @@ img { display: block; max-width: 100%; }
 }
 
 .steps h3 { font-size: 1.2rem; margin-bottom: 4px; }
-
-/* ---------- Ponies ---------- */
-
-.pony-grid {
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 56px 40px;
-}
-
-.pony h3 { margin: 18px 0 4px; font-size: 1.6rem; }
-
-.pony-meta {
-  font-size: 0.9rem;
-  color: var(--ink-faint);
-  margin-bottom: 10px;
-}
-
-.pony p:not(.pony-meta) { margin-bottom: 12px; }
 
 /* ---------- Prices ---------- */
 
@@ -421,14 +382,6 @@ img { display: block; max-width: 100%; }
   display: block;
 }
 
-.price-table .pkg-desc {
-  display: block;
-  font-size: 0.92rem;
-  color: var(--ink-soft);
-  max-width: 28em;
-  margin-top: 2px;
-}
-
 .price-table .pkg-note {
   display: inline-block;
   margin-top: 6px;
@@ -444,59 +397,6 @@ img { display: block; max-width: 100%; }
 }
 
 .price-table td:last-child { text-align: right; }
-
-.prices-extra {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 56px;
-  margin-top: 48px;
-}
-
-.prices-extra h3 { margin-bottom: 14px; }
-
-.included-list {
-  list-style: none;
-  columns: 1;
-}
-
-.included-list li {
-  padding: 6px 0 6px 22px;
-  position: relative;
-  color: var(--ink-soft);
-}
-
-.included-list li::before {
-  content: "";
-  position: absolute;
-  left: 2px;
-  top: 15px;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  border: 2px solid var(--pasture);
-}
-
-/* Menu-style add-on list with dotted leaders */
-.menu-list { list-style: none; }
-
-.menu-list li {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  padding: 7px 0;
-}
-
-.menu-list .item { color: var(--ink); }
-.menu-list .item small { display: block; color: var(--ink-faint); font-size: 0.85rem; }
-
-.menu-list .leader {
-  flex: 1;
-  border-bottom: 1.5px dotted var(--line-strong);
-  transform: translateY(-4px);
-  min-width: 20px;
-}
-
-.menu-list .cost { font-weight: 700; white-space: nowrap; }
 
 /* ---------- Booking ---------- */
 
@@ -525,15 +425,6 @@ img { display: block; max-width: 100%; }
   border-left: 3px solid var(--hay);
   background: rgba(255, 253, 248, 0.6);
   font-size: 0.95rem;
-}
-
-.aside-phone {
-  font-family: var(--serif);
-  font-size: 1.5rem;
-  color: var(--ink);
-  text-decoration: none;
-  display: inline-block;
-  margin-top: 4px;
 }
 
 .booking-card {
@@ -644,29 +535,6 @@ select.input {
 .choice-desc { font-size: 0.9rem; color: var(--ink-soft); }
 .choice-price { font-weight: 700; white-space: nowrap; }
 
-/* Simple checkbox rows (ponies) */
-.check-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px 20px;
-}
-
-.check {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  cursor: pointer;
-  padding: 4px 0;
-}
-
-.check input {
-  width: 17px;
-  height: 17px;
-  accent-color: var(--barn);
-}
-
-.check small { color: var(--ink-faint); }
-
 /* The main "tell us about your party" box */
 .request-box {
   min-height: 160px;
@@ -760,41 +628,6 @@ select.input {
 
 .care-cols h3 { margin-bottom: 10px; }
 .care-cols p + p { margin-top: 12px; }
-
-/* ---------- Reviews ---------- */
-
-.reviews {
-  display: grid;
-  grid-template-columns: 1.3fr 1fr;
-  gap: 40px;
-  align-items: start;
-}
-
-.reviews-side { display: flex; flex-direction: column; gap: 32px; }
-
-.quote blockquote p {
-  color: var(--ink);
-  font-size: 1.05rem;
-}
-
-.quote.big blockquote p {
-  font-family: var(--serif);
-  font-size: clamp(1.4rem, 2.3vw, 1.85rem);
-  line-height: 1.35;
-}
-
-.quote figcaption {
-  margin-top: 12px;
-  font-size: 0.92rem;
-  color: var(--ink-faint);
-}
-
-.quote figcaption strong { color: var(--ink); font-weight: 700; }
-
-.quote:not(.big) {
-  padding-left: 20px;
-  border-left: 3px solid var(--line-strong);
-}
 
 /* ---------- FAQ ---------- */
 
@@ -961,8 +794,6 @@ select.input {
   .hero-grid,
   .split,
   .booking-grid,
-  .reviews,
-  .prices-extra,
   .care-cols { grid-template-columns: 1fr; gap: 40px; }
 
   .booking-aside { position: static; }
@@ -977,9 +808,8 @@ select.input {
   .section { padding: 64px 0; }
   .main-nav { display: none; }
   .site-header .container { height: 64px; }
-  .pony-grid,
   .photo-gallery { grid-template-columns: 1fr; gap: 24px; }
-  .row-2, .row-3, .check-grid { grid-template-columns: 1fr; }
+  .row-2, .row-3 { grid-template-columns: 1fr; }
   .booking-form, .confirmation { padding: 26px 20px; }
   .form-footer { flex-direction: column; align-items: stretch; }
   .submit-col { text-align: left; }

@@ -1,5 +1,5 @@
 /**
- * PonyPals - party request form
+ * PonyPals757 - party request form
  */
 document.addEventListener('DOMContentLoaded', () => {
   const form = document.getElementById('partyRequestForm');
@@ -20,14 +20,6 @@ document.addEventListener('DOMContentLoaded', () => {
     'pony-rental-for-photos': { name: 'Pony Rental for Photos', price: 275 }
   };
 
-  const ADDONS = {};
-
-  // Earliest bookable date is tomorrow, in the visitor's local time zone
-  const dateInput = form.eventDate;
-  const tomorrow = new Date();
-  tomorrow.setDate(tomorrow.getDate() + 1);
-  dateInput.min = toLocalISODate(tomorrow);
-
   function toLocalISODate(d) {
     const pad = n => String(n).padStart(2, '0');
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -40,46 +32,48 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  function cssEscape(value) {
+    const str = String(value || '');
+    return (typeof CSS !== 'undefined' && CSS.escape)
+      ? CSS.escape(str)
+      : str.replace(/["\\]/g, '\\$&');
+  }
+
+  // Earliest bookable date is tomorrow, in the visitor's local time zone
+  const dateInput = form.eventDate;
+  const tomorrow = new Date();
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  dateInput.min = toLocalISODate(tomorrow);
+
   // ----- Running total -----
   function updateTotal() {
     const pkgInput = form.querySelector('input[name="packageId"]:checked');
     const pkg = PACKAGES[pkgInput?.value] || PACKAGES['pony-party'];
-    const extras = [...form.querySelectorAll('input[name="addOns"]:checked')];
-    const extrasTotal = extras.reduce((sum, cb) => sum + (ADDONS[cb.value] || 0), 0);
 
-    totalEl.textContent = `$${pkg.price + extrasTotal}`;
-    if (extras.length) {
-      totalDetailEl.textContent = `${pkg.name} plus ${extras.length} extra${extras.length > 1 ? 's' : ''} ($${extrasTotal})`;
-    } else if (pkg.startingAt) {
-      totalDetailEl.textContent = `${pkg.name} (starting at $${pkg.price})`;
-    } else {
-      totalDetailEl.textContent = pkg.name;
+    totalEl.textContent = `$${pkg.price}`;
+    totalDetailEl.textContent = pkg.startingAt
+      ? `${pkg.name} (starting at $${pkg.price})`
+      : pkg.name;
+  }
+
+  function clearInvalid(target) {
+    if (target.getAttribute('aria-invalid') === 'true') {
+      target.removeAttribute('aria-invalid');
     }
   }
 
   form.addEventListener('change', e => {
-    if (e.target.name === 'packageId' || e.target.name === 'addOns') updateTotal();
-    if (e.target.getAttribute('aria-invalid') === 'true') e.target.removeAttribute('aria-invalid');
+    if (e.target.name === 'packageId') updateTotal();
+    clearInvalid(e.target);
   });
-  form.addEventListener('input', e => {
-    if (e.target.getAttribute('aria-invalid') === 'true') e.target.removeAttribute('aria-invalid');
-  });
+  form.addEventListener('input', e => clearInvalid(e.target));
 
   updateTotal();
 
-  // ----- Links elsewhere on the page that pre-fill the form -----
-  const cssEsc = (v) => (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(String(v || '')) : String(v || '').replace(/["\\]/g, '\\$&');
-
-  document.querySelectorAll('.pick-pony').forEach(link => {
-    link.addEventListener('click', () => {
-      const cb = form.querySelector(`input[name="selectedPonies"][value="${cssEsc(link.dataset.pony)}"]`);
-      if (cb) cb.checked = true;
-    });
-  });
-
+  // ----- Package table links pre-select the corresponding radio option -----
   document.querySelectorAll('.pick-pkg').forEach(link => {
     link.addEventListener('click', () => {
-      const radio = form.querySelector(`input[name="packageId"][value="${cssEsc(link.dataset.pkg)}"]`);
+      const radio = form.querySelector(`input[name="packageId"][value="${cssEscape(link.dataset.pkg)}"]`);
       if (radio) {
         radio.checked = true;
         updateTotal();
@@ -133,9 +127,6 @@ document.addEventListener('DOMContentLoaded', () => {
     showErrors(messages, fields);
     if (messages.length) return;
 
-    const checkedValues = name =>
-      [...form.querySelectorAll(`input[name="${name}"]:checked`)].map(cb => cb.value);
-
     const payload = {
       packageId: form.querySelector('input[name="packageId"]:checked').value,
       eventDate: dateInput.value,
@@ -144,8 +135,6 @@ document.addEventListener('DOMContentLoaded', () => {
       childName: form.childName.value.trim(),
       childAge: form.childAge.value ? parseInt(form.childAge.value, 10) : null,
       estimatedKids: form.estimatedKids.value ? parseInt(form.estimatedKids.value, 10) : null,
-      selectedPonies: checkedValues('selectedPonies'),
-      addOns: checkedValues('addOns'),
       specialRequests: form.specialRequests.value.trim(),
       parentName: form.parentName.value.trim(),
       email: form.email.value.trim(),

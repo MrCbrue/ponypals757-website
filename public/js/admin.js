@@ -1,12 +1,14 @@
 /**
- * PonyPals owner portal - party request list
+ * PonyPals757 owner portal - party request list
  */
 document.addEventListener('DOMContentLoaded', () => {
+  const ALLOWED_STATUSES = ['Pending', 'Confirmed', 'Completed', 'Cancelled'];
+  const esc = window.PonyPals.escapeHtml;
+  const $ = id => document.getElementById(id);
+  const tbody = $('requestsTbody');
+
   let allRequests = [];
   let currentFilter = 'all';
-
-  const tbody = document.getElementById('requestsTbody');
-  const $ = id => document.getElementById(id);
 
   async function fetchRequests() {
     try {
@@ -15,9 +17,7 @@ document.addEventListener('DOMContentLoaded', () => {
         window.location.href = '/admin';
         return;
       }
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
-      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       if (!data.success) throw new Error(data.message);
       allRequests = Array.isArray(data.requests) ? data.requests : [];
@@ -47,7 +47,55 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!iso) return '';
     if (!/^\d{4}-\d{2}-\d{2}$/.test(String(iso))) return String(iso);
     const [y, m, d] = iso.split('-').map(Number);
-    return new Date(y, m - 1, d).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+    return new Date(y, m - 1, d).toLocaleDateString('en-US', {
+      weekday: 'short', month: 'short', day: 'numeric', year: 'numeric'
+    });
+  }
+
+  function renderRequestRow(r) {
+    const receivedDate = r.createdAt ? new Date(r.createdAt) : null;
+    const received = receivedDate && !Number.isNaN(receivedDate.getTime())
+      ? receivedDate.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+      : '';
+    const ponies = r.selectedPonies?.length ? `<div class="muted">Ponies: ${esc(r.selectedPonies.join(', '))}</div>` : '';
+    const extras = r.addOns?.length ? `<div class="muted">Extras: ${esc(r.addOns.join(', '))}</div>` : '';
+    const child = r.childName && r.childName !== 'Birthday Star' ? esc(r.childName) : 'Rider';
+    const rawStatus = String(r.status || 'Pending');
+    const status = ALLOWED_STATUSES.includes(rawStatus) ? rawStatus : 'Pending';
+    const safeTel = String(r.phone || '').replace(/[^0-9+#*,-]/g, '');
+    const safeMailto = encodeURIComponent(String(r.email || '').trim());
+
+    return `
+      <tr>
+        <td>
+          <div class="ref-id">${esc(r.id)}</div>
+          <div class="muted">Received ${esc(received)}</div>
+        </td>
+        <td>
+          <div class="strong">${esc(r.parentName)}</div>
+          <div><a href="tel:${esc(safeTel)}">${esc(r.phone)}</a></div>
+          <div><a href="mailto:${esc(safeMailto)}">${esc(r.email)}</a></div>
+        </td>
+        <td>
+          <div class="strong">${esc(r.packageName)}</div>
+          ${ponies}
+          ${extras}
+        </td>
+        <td>
+          <div class="strong">${esc(formatEventDate(r.eventDate))}, ${esc(r.eventTime)}</div>
+          <div>${esc(r.locationAddress)}</div>
+          <div class="muted">${child}${r.childAge ? `, age ${Number(r.childAge)}` : ''} &middot; ${Number(r.estimatedKids) || '?'} rider(s)${r.surfaceType ? ` &middot; ${esc(r.surfaceType)}` : ''}</div>
+          ${r.specialRequests ? `<div class="notes">${esc(r.specialRequests)}</div>` : ''}
+        </td>
+        <td class="strong">$${Number(r.estimatedTotal) || 0}</td>
+        <td>
+          <span class="status status-${status.toLowerCase()}">${esc(status)}</span>
+          <select class="status-select" data-id="${esc(r.id)}" aria-label="Change status">
+            ${ALLOWED_STATUSES.map(s => `<option ${s === status ? 'selected' : ''}>${s}</option>`).join('')}
+          </select>
+          <button class="delete-btn" data-id="${esc(r.id)}">Delete</button>
+        </td>
+      </tr>`;
   }
 
   function renderTable() {
@@ -60,53 +108,7 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
 
-    tbody.innerHTML = rows.map(r => {
-      const receivedDate = r.createdAt ? new Date(r.createdAt) : null;
-      const received = receivedDate && !Number.isNaN(receivedDate.getTime())
-        ? receivedDate.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
-        : '';
-      const ponies = r.selectedPonies?.length ? `<div class="muted">Ponies: ${esc(r.selectedPonies.join(', '))}</div>` : '';
-      const extras = r.addOns?.length ? `<div class="muted">Extras: ${esc(r.addOns.join(', '))}</div>` : '';
-      const child = r.childName && r.childName !== 'Birthday Star' ? esc(r.childName) : 'Rider';
-      const allowedStatuses = ['Pending', 'Confirmed', 'Completed', 'Cancelled'];
-      const rawStatus = String(r.status || 'Pending');
-      const status = allowedStatuses.includes(rawStatus) ? rawStatus : 'Pending';
-      const safeTel = String(r.phone || '').replace(/[^0-9+#*,-]/g, '');
-      const safeMailto = encodeURIComponent(String(r.email || '').trim());
-
-      return `
-        <tr>
-          <td>
-            <div class="ref-id">${esc(r.id)}</div>
-            <div class="muted">Received ${esc(received)}</div>
-          </td>
-          <td>
-            <div class="strong">${esc(r.parentName)}</div>
-            <div><a href="tel:${esc(safeTel)}">${esc(r.phone)}</a></div>
-            <div><a href="mailto:${esc(safeMailto)}">${esc(r.email)}</a></div>
-          </td>
-          <td>
-            <div class="strong">${esc(r.packageName)}</div>
-            ${ponies}
-            ${extras}
-          </td>
-          <td>
-            <div class="strong">${esc(formatEventDate(r.eventDate))}, ${esc(r.eventTime)}</div>
-            <div>${esc(r.locationAddress)}</div>
-            <div class="muted">${child}${r.childAge ? `, age ${Number(r.childAge)}` : ''} &middot; ${Number(r.estimatedKids) || '?'} rider(s)${r.surfaceType ? ` &middot; ${esc(r.surfaceType)}` : ''}</div>
-            ${r.specialRequests ? `<div class="notes">${esc(r.specialRequests)}</div>` : ''}
-          </td>
-          <td class="strong">$${Number(r.estimatedTotal) || 0}</td>
-          <td>
-            <span class="status status-${status.toLowerCase()}">${esc(status)}</span>
-            <select class="status-select" data-id="${esc(r.id)}" aria-label="Change status">
-              ${allowedStatuses.map(s =>
-                `<option ${s === status ? 'selected' : ''}>${s}</option>`).join('')}
-            </select>
-            <button class="delete-btn" data-id="${esc(r.id)}">Delete</button>
-          </td>
-        </tr>`;
-    }).join('');
+    tbody.innerHTML = rows.map(renderRequestRow).join('');
   }
 
   // Event delegation so listeners survive re-renders
@@ -176,15 +178,6 @@ document.addEventListener('DOMContentLoaded', () => {
       window.location.href = '/admin';
     }
   });
-
-  function esc(str) {
-    return String(str ?? '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#039;');
-  }
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {

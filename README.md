@@ -35,7 +35,14 @@ npm test           # runs against a temp copy of the data, never the real bookin
 ## Project layout
 
 ```
-server.js            HTTP server + JSON API (node:http, no framework)
+server.js            HTTP server entry point and route dispatcher (node:http)
+lib/
+  auth.js            admin sessions, CSRF checks, proxy IP/HTTPS, rate limits
+  env.js             .env parsing and Linux host/port resolution
+  http.js            security headers, response helpers, static file server
+  storage.js         durable JSON persistence with read-only fallback
+  templates.js       server-rendered owner sign-in and unavailable pages
+  validation.js      booking and status update validation
 data/
   packages.json      packages and prices
   ponies.json        optional pony profiles
@@ -44,10 +51,13 @@ public/
   index.html         customer site + request form
   photos.html        photos gallery page (/photos)
   admin.html         owner portal (/admin)
-  css/style.css
+  css/style.css      public site styles
+  css/admin.css      owner portal and sign-in styles
+  js/site.js         shared progressive enhancements and helpers
   js/app.js          form, running total, submission
   js/photos.js       gallery loader
   js/admin.js        request list, status updates
+  js/login.js        owner portal sign-in form handler
   images/            drop photos and optional logo.* here
 tests/test-app.js
 ```
