@@ -8,7 +8,7 @@ Website for PonyPals757 in Hampton, Virginia. Runs on plain Node.js with no npm 
 ADMIN_PASSWORD=choose-a-strong-password node server.js     # or: npm start
 ```
 
-You can also put `ADMIN_PASSWORD` (and optional `ADMIN_USER`, `ADMIN_SESSION_SECRET`, `HOST`, `PORT`, `PONYPALS_REQUESTS_FILE`) in a local `.env` file (ignored by git).
+You can also put `ADMIN_PASSWORD` (and optional `ADMIN_USER`, `ADMIN_SESSION_SECRET`, `DISCORD_WEBHOOK_URL`, `HOST`, `PORT`, `PONYPALS_REQUESTS_FILE`) in a local `.env` file (ignored by git). When `DISCORD_WEBHOOK_URL` is set, new booking requests are automatically posted to that Discord webhook.
 
 - Server binds to `127.0.0.1:3000` by default (ready to sit behind a reverse proxy like Nginx or Caddy). Override with `HOST` / `PORT` if needed.
 - Website: http://127.0.0.1:3000
@@ -38,6 +38,7 @@ npm test           # runs against a temp copy of the data, never the real bookin
 server.js            HTTP server entry point and route dispatcher (node:http)
 lib/
   auth.js            admin sessions, CSRF checks, proxy IP/HTTPS, rate limits
+  discord.js         optional Discord webhook order notifications
   env.js             .env parsing and Linux host/port resolution
   http.js            security headers, response helpers, static file server
   storage.js         durable JSON persistence with read-only fallback

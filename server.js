@@ -45,6 +45,11 @@ const {
   renderAdminLoginPage,
   renderAdminUnconfiguredPage
 } = require('./lib/templates');
+const {
+  getDiscordWebhookUrl,
+  isValidDiscordWebhookUrl,
+  sendDiscordOrderNotification
+} = require('./lib/discord');
 
 function loadDotEnv(explicitPaths = null) {
   return loadDotEnvBase(explicitPaths, __dirname);
@@ -331,6 +336,10 @@ async function handleApiRequest(req, res, method, pathname) {
 
     console.log(`[PonyPals757] New party request created: ${created.booking.id} by ${sanitizeForLog(created.booking.parentName)}`);
 
+    Promise.resolve(notifyDiscord(created.booking)).catch(err => {
+      console.warn(`[PonyPals757] Discord webhook unexpected error for ${created.booking.id}: ${err && err.message ? err.message : err}`);
+    });
+
     return sendJson(req, res, 201, {
       success: true,
       message: 'Hooray! Your party request has been received. We will contact you within 24 hours to confirm!',
@@ -518,8 +527,14 @@ server.requestTimeout = 30000;
 server.keepAliveTimeout = 65000;
 server.maxHeadersCount = 100;
 
+let notifyDiscord = sendDiscordOrderNotification;
+
 if (require.main === module) {
   const adminConfigured = Boolean(getAdminConfig().password);
+  const webhookUrl = getDiscordWebhookUrl();
+  const discordStatus = !webhookUrl
+    ? 'not configured'
+    : (isValidDiscordWebhookUrl(webhookUrl) ? 'enabled' : 'INVALID DISCORD_WEBHOOK_URL');
   server.on('error', err => {
     console.error(`[PonyPals757] Failed to start server on http://${HOST}:${PORT}: ${err.message}`);
     process.exit(1);
@@ -533,6 +548,7 @@ if (require.main === module) {
     console.log(`Website: http://${HOST}:${PORT}`);
     console.log(`Photos: http://${HOST}:${PORT}/photos`);
     console.log(`Admin Dashboard: http://${HOST}:${PORT}/admin (${adminConfigured ? 'auth enabled' : 'LOCKED - set ADMIN_PASSWORD'})`);
+    console.log(`Discord Webhook: ${discordStatus}`);
     console.log('====================================================');
   });
 }
@@ -548,5 +564,8 @@ handleRequest.resolveBindPort = resolveBindPort;
 handleRequest.HOST = HOST;
 handleRequest.PORT = PORT;
 handleRequest._resetRateLimits = () => auth.resetRateLimits();
+handleRequest._setDiscordNotifier = fn => {
+  notifyDiscord = typeof fn === 'function' ? fn : sendDiscordOrderNotification;
+};
 
 module.exports = handleRequest;

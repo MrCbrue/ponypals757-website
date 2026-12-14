@@ -16,7 +16,8 @@ process.on('exit', () => {
   try { fs.unlinkSync(tmpRequestsFile); } catch (_) { /* already gone */ }
 });
 
-const { handleRequest, HOST, parseEnvContent, loadDotEnv, resolveBindHost, resolveBindPort, _resetRateLimits } = require('../server.js');
+const { handleRequest, HOST, parseEnvContent, loadDotEnv, resolveBindHost, resolveBindPort, _resetRateLimits, _setDiscordNotifier } = require('../server.js');
+const { isValidDiscordWebhookUrl, buildDiscordOrderPayload, sendDiscordOrderNotification } = require('../lib/discord.js');
 
 class MockRequest extends EventEmitter {
   constructor(method, url, body = null, headers = {}, options = {}) {
@@ -120,6 +121,8 @@ async function runTests() {
 
   const prevUser = process.env.ADMIN_USER;
   const prevPass = process.env.ADMIN_PASSWORD;
+  const prevDiscordWebhook = process.env.DISCORD_WEBHOOK_URL;
+  delete process.env.DISCORD_WEBHOOK_URL;
 
   try {
     // 0. Default bind host
@@ -540,6 +543,100 @@ async function runTests() {
     }
     assert(bookingRateLimited, 'POST /api/requests enforces per-IP rate limiting (429)');
 
+    // 13. Discord webhook notifications
+    console.log('\nTest 13: Discord webhook order notifications');
+    assert(
+      isValidDiscordWebhookUrl('https://discord.com/api/webhooks/1234567890/abcdef-token_123'),
+      'Accepts valid HTTPS discord.com webhook URL'
+    );
+    assert(
+      !isValidDiscordWebhookUrl('http://discord.com/api/webhooks/1234567890/token'),
+      'Rejects non-HTTPS Discord webhook URL'
+    );
+    assert(
+      !isValidDiscordWebhookUrl('https://evil.example/api/webhooks/1234567890/token'),
+      'Rejects non-Discord webhook host'
+    );
+
+    const sampleBooking = {
+      id: 'REQ-TEST1234',
+      createdAt: '2026-12-14T04:00:00.000Z',
+      parentName: 'Alex Morgan',
+      email: 'alex@example.com',
+      phone: '(757) 555-0199',
+      childName: 'Maya',
+      childAge: 6,
+      eventDate: '2026-12-20',
+      eventTime: 'Early afternoon (1 to 3pm)',
+      locationAddress: '123 Maple St, Hampton, VA',
+      estimatedKids: 8,
+      packageName: 'Pony Party',
+      estimatedTotal: 275,
+      specialRequests: '@everyone Backyard lawn with wide gate'
+    };
+    const discordPayload = buildDiscordOrderPayload(sampleBooking);
+    assert(
+      Array.isArray(discordPayload.allowed_mentions?.parse) && discordPayload.allowed_mentions.parse.length === 0,
+      'Discord payload disables mentions so user input cannot ping channels'
+    );
+    assert(
+      discordPayload.embeds?.[0]?.title?.includes('Pony Party') &&
+      discordPayload.embeds?.[0]?.footer?.text?.includes('REQ-TEST1234'),
+      'Discord embed includes package title and reference footer'
+    );
+
+    const skippedRes = await sendDiscordOrderNotification(sampleBooking, { webhookUrl: '' });
+    assert(skippedRes.skipped === true && skippedRes.reason === 'not_configured', 'Skips cleanly when DISCORD_WEBHOOK_URL is unset');
+
+    const invalidRes = await sendDiscordOrderNotification(sampleBooking, { webhookUrl: 'https://example.com/not-discord' });
+    assert(invalidRes.skipped === true && invalidRes.reason === 'invalid_url', 'Skips cleanly when DISCORD_WEBHOOK_URL is invalid');
+
+    let fetchedUrl = null;
+    let fetchedBody = null;
+    const okRes = await sendDiscordOrderNotification(sampleBooking, {
+      webhookUrl: 'https://discord.com/api/webhooks/1111111111/mock-token\r',
+      fetchImpl: async (url, init) => {
+        fetchedUrl = url;
+        fetchedBody = JSON.parse(init.body);
+        return { ok: true, status: 204 };
+      }
+    });
+    assert(
+      okRes.sent === true &&
+      okRes.status === 204 &&
+      fetchedUrl === 'https://discord.com/api/webhooks/1111111111/mock-token' &&
+      fetchedBody?.embeds?.[0]?.footer?.text === 'Reference: REQ-TEST1234',
+      'Sends JSON embed payload to Discord webhook and strips trailing CR'
+    );
+
+    const errRes = await sendDiscordOrderNotification(sampleBooking, {
+      webhookUrl: 'https://discord.com/api/webhooks/1111111111/mock-token',
+      fetchImpl: async () => ({ ok: false, status: 500 })
+    });
+    assert(errRes.sent === false && errRes.status === 500, 'Handles non-2xx Discord response without throwing');
+
+    _resetRateLimits();
+    let notifiedBooking = null;
+    _setDiscordNotifier(async b => { notifiedBooking = b; });
+    try {
+      const resWithHook = await simulate('POST', '/api/requests', bookingPayload);
+      await new Promise(resolve => setImmediate(resolve));
+      assert(
+        resWithHook.statusCode === 201 &&
+        notifiedBooking &&
+        notifiedBooking.id === resWithHook.json.booking.id,
+        'POST /api/requests invokes Discord notifier with the created booking'
+      );
+
+      // Even if notifier rejects, booking creation still succeeds with 201
+      _setDiscordNotifier(async () => { throw new Error('simulated webhook outage'); });
+      const resHookFail = await simulate('POST', '/api/requests', bookingPayload);
+      await new Promise(resolve => setImmediate(resolve));
+      assert(resHookFail.statusCode === 201, 'POST /api/requests still returns 201 if Discord notifier throws');
+    } finally {
+      _setDiscordNotifier(null);
+    }
+
     console.log(`\n================================`);
     console.log(`Test Results: ${passed} Passed, ${failed} Failed`);
     console.log(`================================`);
@@ -555,6 +652,8 @@ async function runTests() {
     else process.env.ADMIN_USER = prevUser;
     if (prevPass === undefined) delete process.env.ADMIN_PASSWORD;
     else process.env.ADMIN_PASSWORD = prevPass;
+    if (prevDiscordWebhook === undefined) delete process.env.DISCORD_WEBHOOK_URL;
+    else process.env.DISCORD_WEBHOOK_URL = prevDiscordWebhook;
   }
 }
 
